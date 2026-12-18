@@ -39,7 +39,7 @@ chip recordings. See [docs/next-steps.md](docs/next-steps.md).
    if you want to go back.
 2. **Choose a profile:** load and run `picoconf.prg` on the C64. CRSR up/down, RETURN uses
    the profile (the sound stops for ~1 s while the board builds it), S saves it as the
-   power-on default.
+   power-on default. The manual: [docs/picoconf.md](docs/picoconf.md).
 3. Or from BASIC (profile 14 here):
    ```basic
    10 FOR I=1 TO 4: READ K: POKE 54303,K: NEXT
@@ -74,6 +74,7 @@ sources the firmware needs (the profile tables, the self-test dump and its hashe
 
 ## Documentation
 
+- [docs/picoconf.md](docs/picoconf.md): the config tool's manual.
 - [docs/config-protocol.md](docs/config-protocol.md): the configuration protocol (the C64 side).
 - [docs/pd-sid-hardware.md](docs/pd-sid-hardware.md): the board: pins, bus timing, audio.
 - [docs/notes.md](docs/notes.md), [docs/next-steps.md](docs/next-steps.md): the work log.
