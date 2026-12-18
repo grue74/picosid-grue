@@ -1,0 +1,13 @@
+# PD-SID original firmware: never commit (not ours); delete when no longer needed
+*.uf2
+*.prg
+build/
+out/
+# gen/: the generated sources the builds need are tracked; pipecheck's outputs are not
+firmware/*/gen/*.raw
+firmware/*/gen/*.bin
+__pycache__/
+build-*/
+
+# private working notes (local paths): not published
+CLAUDE.md

@@ -1,0 +1,13 @@
+/* picosid-grue: the SDK's section_copy_to_ram_rodata.incl, plus the chip profile builder
+   (libpfbuild.a: residfp in RESIDFP_SAMPLED mode). Its code and constants stay in flash:
+   it runs only at power-on and on a profile switch, and the RAM is the sound's. This
+   section comes before .text (RAM), so the first match keeps them here. */
+SECTIONS
+{
+    .rodata : {
+        /* segments not marked as .flashdata are instead pulled into .data (in RAM) to avoid accidental flash accesses */
+        *(SORT_BY_ALIGNMENT(SORT_BY_NAME(.flashdata*)))
+        *libpfbuild.a:*(.text* .rodata* .gcc_except_table*)
+        . = ALIGN(4);
+    } > TEXT_STORE
+}
