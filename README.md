@@ -13,9 +13,8 @@ Free software under the GNU GPL v2 or later (see `COPYING`), as residfp is.
 
 ## What it does
 
-- **Voices:** cycle-exact residfp voices (waveforms, combined waveforms, envelopes, ring
-  modulation, sync, OSC3/ENV3 reads), identical to residfp on the test tunes and in random
-  tests.
+- **Voices:** residfp's voices (waveforms, combined waveforms, envelopes, ring modulation,
+  sync): they sound identical to residfp.
 - **Filter:** residfp-grue's 6581 filter (with its distortion) and its 8580 filter, in
   fixed point at a quarter of the SID clock, built on the board from the chosen profile.
 - **Profiles:** 25 6581 and 11 8580 profiles (averages included), each classed light / mid / dark by
