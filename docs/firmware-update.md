@@ -175,6 +175,11 @@ family: the boot ROM writes them at their flash offsets):
     picotool partition create firmware/picosid/pt.json pt.uf2
     python tools/ptuf2.py <directory>      (blank-a.uf2, blank-b.uf2, blank-table.uf2)
 
+The `pt.uf2` made so (with the table's SHA-256 hash) is the one tested on both boards; it is
+kept as `firmware/picosid/pt.uf2`, and the releases ship that file. (picotool as the release
+workflow builds it leaves the hash out: the boot ROM would take that table too, but it is
+untested.)
+
 Done this way on the board on 2026-12-19 (each drop: BOOTSEL through the 1200-baud reboot,
 wait ~5 s for the drive, copy; after the copy the board restarts):
 

@@ -2,8 +2,8 @@
 
 picosid is installed once over USB, from a PC. After that every update can come from the
 C64 with `picoflash`, with no more steps on the PC (or over USB again, if you prefer). The
-release files are on the GitHub release page: `picosid.uf2`, `picoflash.d64`, `pt.uf2`
-and `blank-a.uf2`, `blank-b.uf2`, `blank-table.uf2`.
+release files are on the GitHub release page: `picosid.uf2`, `picoflash.d64`, `pt.uf2`,
+`blank-b.uf2` (the install), `picoconf.prg`, and `back-to-pdsid.zip` (the way back).
 
 The board's settings (the profile and its options) stay through every update.
 
@@ -70,6 +70,6 @@ USB always works too.
 
 ## Back to the original PD-SID firmware
 
-Not tried on a board yet: remove the slots first (BOOTSEL, copy `blank-a.uf2`, BOOTSEL,
-copy `blank-b.uf2`, BOOTSEL, copy `blank-table.uf2`), then copy the original firmware's
-`.uf2`. The details: [firmware-update.md](firmware-update.md).
+Not tried on a board yet. `back-to-pdsid.zip` holds the files and a README: remove the
+slots first (BOOTSEL, copy `blank-a.uf2`, BOOTSEL, copy `blank-b.uf2`, BOOTSEL, copy
+`blank-table.uf2`), then copy the original firmware's `.uf2` (your own copy). The details: [firmware-update.md](firmware-update.md).

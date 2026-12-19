@@ -1,8 +1,8 @@
 # Builds a release's files from its tag on GitHub: the firmware (picosid.uf2, the lean
 # build; the Pico SDK and ARM's toolchain, the versions the project is developed with),
 # picoconf.prg (64tass), the C64 update disk (picoflash.d64: picoflash and the same
-# firmware in LOAD parts) and the slot layout's UF2s (pt.uf2, blank-*.uf2: docs/firmware-update.md, "The first install"),
-# and attaches them to the release (replacing files of the same name).
+# firmware in LOAD parts), the slot layout's UF2s (pt.uf2, blank-b.uf2) and the way back
+# (back-to-pdsid.zip: docs/updating.md), and attaches them to the release (replacing files of the same name).
 #
 # Runs when a v* tag is pushed, or by hand for an existing release's tag (Actions, "Build
 # release", Run workflow).
@@ -67,16 +67,22 @@ jobs:
           parts=$(for f in picosid.upd[1-9]; do echo "$f=PICOSID.UPD${f#picosid.upd}"; done)
           python3 ../firmware/tools/d64.py -n "PICOSID UPDATE" --id pu picoflash.d64 picoflash.prg=PICOFLASH $parts
 
+      # pt.uf2 is the table the boards were tested with, kept in the repository: the
+      # picotool built here leaves out the table's hash (the local one adds it).
       - name: The slot layout's UF2s
         run: |
-          build/_deps/picotool/picotool partition create firmware/picosid/pt.json build/pt.uf2
+          cp firmware/picosid/pt.uf2 build/pt.uf2
           python3 firmware/tools/ptuf2.py build
+          mkdir -p build/back-to-pdsid
+          cp build/blank-a.uf2 build/blank-b.uf2 build/blank-table.uf2 \
+             firmware/tools/back-to-pdsid/README.txt build/back-to-pdsid/
+          cd build && zip -r back-to-pdsid.zip back-to-pdsid
 
       - name: Attach to the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          F="picosid.uf2 picoconf.prg picoflash.d64 pt.uf2 blank-a.uf2 blank-b.uf2 blank-table.uf2"
+          F="picosid.uf2 picoconf.prg picoflash.d64 pt.uf2 blank-b.uf2 back-to-pdsid.zip"
           for f in $F; do cp "build/$f" .; done
           sha256sum $F
           gh release upload "$TAG" $F --clobber
