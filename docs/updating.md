@@ -1,9 +1,9 @@
-# Updating the firmware
+# Installing and updating the firmware
 
-Two ways: from a PC over USB (always works, also for the first install), or from the C64
-with `picoflash` (from release 0.3, once the board has its firmware slots). The release
-files are on the GitHub release page: `picosid.uf2`, `picoflash.d64`, `pt.uf2` and
-`blank-a.uf2`, `blank-b.uf2`, `blank-table.uf2`.
+picosid is installed once over USB, from a PC. After that every update can come from the
+C64 with `picoflash`, with no more steps on the PC (or over USB again, if you prefer). The
+release files are on the GitHub release page: `picosid.uf2`, `picoflash.d64`, `pt.uf2`
+and `blank-a.uf2`, `blank-b.uf2`, `blank-table.uf2`.
 
 The board's settings (the profile and its options) stay through every update.
 
@@ -20,35 +20,36 @@ restarts (the drive goes away by itself). To get the drive:
 
 Give the drive a few seconds to appear after each restart.
 
-## From a PC (USB)
+## Installing picosid (once, over USB)
 
-Get the BOOTSEL drive, copy `picosid.uf2` to it. That's all.
+From the PD-SID's original firmware, or from picosid 0.1/0.2. Keep a copy of the original
+firmware if you want to go back to it.
 
-With the slots installed (below), the dropped firmware goes into the slot not running and
-starts; it then stays. Without them, it replaces the firmware at the start of the flash, as
-on any RP2350 board.
-
-Keep a copy of the PD-SID's original firmware if you want to go back to it.
-
-## Getting the board ready for updates from the C64 (once, over USB)
-
-The C64 updater writes the new firmware next to the running one (two slots, A and B), so
-a failed or broken update never leaves the board without a working firmware. The slots
-need a partition table, installed once over USB. Each step is one copy to the BOOTSEL
-drive; after each copy the board restarts, so get the drive again for the next one:
+The install puts two firmware slots (A and B) into the flash, so that later updates go
+next to the running firmware and a failed or broken update never leaves the board without
+one. Three copies to the BOOTSEL drive; after each copy the board restarts, so get the
+drive again for the next one:
 
 1. Copy `blank-b.uf2` (clears slot B's start, so nothing old there can start later).
 2. Copy `pt.uf2` (the partition table). The board comes back as the BOOTSEL drive by
    itself: there is no firmware in a slot yet.
 3. Copy `picosid.uf2`. The board starts it from a slot.
 
-The board's serial console (`i`) then says which slot runs. If the C64 updater says
-"The board has no firmware slots yet", this part hasn't been done.
+That's all: from now on updates come from the C64 (below), with nothing else to do on the
+PC. The board's serial console (`i`) says which slot runs.
+
+(Copying only `picosid.uf2` also installs picosid and it plays, but without the slots:
+then picoflash says "The board has no firmware slots yet", and the three steps above are
+needed once before updating from the C64.)
+
+## Updating over USB
+
+Get the BOOTSEL drive, copy the new `picosid.uf2` to it. With the slots, the boot ROM puts
+it into the slot not running and starts it; it then stays.
 
 ## From the C64 (picoflash)
 
-Needs: the slots installed (above), and a picosid firmware with the update mode (0.3 or
-later) running on the board.
+Needs: picosid 0.3 or later, installed as above (with the slots).
 
 1. Put `picoflash.d64` on a disk, an SD2IEC, an Ultimate's drive or the like. It holds
    `PICOFLASH` and the firmware in parts, `PICOSID.UPD1`, `PICOSID.UPD2`, ...: keep them
@@ -64,8 +65,8 @@ later) running on the board.
    it: "The new firmware is confirmed: it stays."
 
 If anything goes wrong (a read error, a power cut, the new firmware not starting, no
-confirm), the board goes back to the firmware it had; run picoflash again. Running a newer
-firmware over USB always works too.
+confirm), the board goes back to the firmware it had; run picoflash again. Updating over
+USB always works too.
 
 ## Back to the original PD-SID firmware
 

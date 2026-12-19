@@ -33,10 +33,11 @@ chip recordings. See [docs/next-steps.md](docs/next-steps.md).
 
 ## Using it
 
-1. **Flash:** hold the PD-SID's BOOT button while connecting USB (or reboot it into BOOTSEL)
-   and copy `picosid.uf2` to the drive that appears. Keep a copy of the original firmware
-   if you want to go back. Later updates can come from the C64 (`picoflash.d64`) once the
-   board's firmware slots are installed: [docs/updating.md](docs/updating.md).
+1. **Install (once, over USB):** hold the PD-SID's BOOT button while connecting USB, and
+   copy `blank-b.uf2`, `pt.uf2` and `picosid.uf2` to the drive that appears, one at a time
+   (the board restarts after each). After that, updates come from the C64
+   (`picoflash.d64`), nothing else needed. Keep a copy of the original firmware if you
+   want to go back. The details: [docs/updating.md](docs/updating.md).
 2. **Choose a profile:** load and run `picoconf.prg` on the C64. CRSR up/down, RETURN uses
    the profile (the sound stops for ~1 s while the board builds it), S saves it as the
    power-on default. The manual: [docs/picoconf.md](docs/picoconf.md).
