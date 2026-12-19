@@ -13,6 +13,8 @@ param([string]$cmd = 'status', [string]$arg1, [int]$arg2 = 10)
 $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 
 function Get-PicoPort {
+    # $env:PICO_PORT (e.g. COM13) picks one of several boards
+    if ($env:PICO_PORT) { return $env:PICO_PORT }
     # the RP2350's CDC port (VID 2E8A)
     $d = Get-PnpDevice -PresentOnly -Class Ports -ErrorAction SilentlyContinue |
         Where-Object { $_.InstanceId -match 'VID_2E8A' } | Select-Object -First 1

@@ -39,6 +39,8 @@ enum
                                        the scale a step, both axes, any POT mode */
     SC_CMD_UPDATE = 0x0e,           /* SC_UPDATE_MAGIC: the firmware update mode
                                        (docs/firmware-update.md), until the board reboots */
+    SC_CMD_CONFIRM = 0x0f,          /* SC_CONFIRM_MAGIC: keep the firmware on trial (after
+                                       an update); the answer as update mode's */
     SC_CMD_CAL_FIRST = 0x10,        /* 0x10-0x17: X min, X max, Y min, Y max, low byte first */
     SC_CMD_CAL_LAST = 0x17,
     SC_CMD_DEFAULTS = 0x7f,
@@ -47,6 +49,7 @@ enum
 #define SC_SAVE_MAGIC 0xa5
 #define SC_DEFAULTS_MAGIC 0x5a
 #define SC_UPDATE_MAGIC 0x55
+#define SC_CONFIRM_MAGIC 0x5a
 #define SC_SAMPLE_AS_CHIP 255
 #define SC_MODEL_UNSET 0xff         /* settings saved before the models (sc_settle fills in) */
 #define SC_POT_TRIM_MAX 10
@@ -98,6 +101,7 @@ enum
     SC_EV_MUTE,                     /* command $09 = 1 */
     SC_EV_UNMUTE,                   /* command $09 = 0 */
     SC_EV_UPDATE,                   /* command $0E: the update mode */
+    SC_EV_CONFIRM,                  /* command $0F: confirm the firmware on trial */
 };
 
 /* the identify answer (docs/config-protocol.md), on $D41D-$D41F until the next SID write */

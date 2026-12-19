@@ -362,11 +362,34 @@ int checkDump(const char* path, const std::vector<uint8_t>& image, bool sid2)
     return 0;
 }
 
+// The image as mkupdate.py puts it in the file: the TBYB flag set in its IMAGE_DEF (the one
+// block in the first 4 KB, starting with the IMAGE_TYPE item). Empty if it isn't there.
+std::vector<uint8_t> markTbyb(std::vector<uint8_t> image)
+{
+    int found = 0;
+    size_t at = 0;
+    for (size_t i = 0; i + 8 <= image.size() && i < 4096; i += 4)
+        if (image[i] == 0xd3 && image[i + 1] == 0xde && image[i + 2] == 0xff && image[i + 3] == 0xff)
+        {
+            found++;
+            at = i + 4;
+        }
+    if (found != 1 || image[at] != 0x42 || image[at + 1] != 1 || (image[at + 2] & 0x0f) != 1)
+        return {};
+    image[at + 3] |= 0x80;          // PICOBIN_IMAGE_TYPE_EXE_TBYB_BITS (0x8000), high byte
+    return image;
+}
+
 int main(int argc, char** argv)
 {
     if ((argc == 4 || argc == 5) && std::strcmp(argv[1], "--dump") == 0)
     {
-        const std::vector<uint8_t> image = readFile(argv[3]);
+        const std::vector<uint8_t> image = markTbyb(readFile(argv[3]));
+        if (image.empty())
+        {
+            std::printf("can't read the image, or it has no IMAGE_DEF to mark\n");
+            return 2;
+        }
         const int r = checkDump(argv[2], image, argc == 5 && std::strcmp(argv[4], "sid2") == 0);
         std::printf(failures ? "fwcheck: %d FAILED\n" : "fwcheck: all ok\n", failures);
         return r ? r : failures ? 1 : 0;
@@ -377,10 +400,10 @@ int main(int argc, char** argv)
         return 2;
     }
     const std::vector<uint8_t> file = readFile(argv[1]);
-    const std::vector<uint8_t> image = readFile(argv[2]);
+    const std::vector<uint8_t> image = markTbyb(readFile(argv[2]));
     if (file.empty() || image.empty())
     {
-        std::printf("can't read the files\n");
+        std::printf("can't read the files (or the image has no IMAGE_DEF to mark)\n");
         return 2;
     }
     const std::vector<Frame> frames = parse(file);

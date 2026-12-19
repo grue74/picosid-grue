@@ -26,7 +26,6 @@
 #include <malloc.h>
 #include <cstdarg>
 extern "C" char __end__;  // the heap's start (the linker script)
-extern "C" char __flash_binary_end;     // our image's end in the flash (the update checks it)
 #include <cstring>
 
 #include "pico/stdlib.h"
@@ -43,6 +42,10 @@ extern "C" char __flash_binary_end;     // our image's end in the flash (the upd
 #include "pico/bootrom.h"
 #include "hardware/watchdog.h"
 #include "hardware/structs/watchdog.h"
+#include "hardware/structs/qmi.h"
+#include "boot/bootrom_constants.h"
+#include "boot/picobin.h"
+#include "boot/picoboot_constants.h"
 
 #include "WaveformCalculator.h"
 #include "testscript.h"
@@ -138,6 +141,18 @@ volatile bool fwResetSeen;              // the C64 reset during the update
 volatile uint32_t fwAnswerSeq;          // core 1: a new answer
 volatile uint8_t fwAnswerNumber, fwAnswerStatus;
 uint32_t fwShownSeq;                    // core 0: the answer shown
+volatile bool fwConfirm;                // command $0F: core 1 confirms the firmware on trial
+
+// The boot (main() reads it from the boot ROM). bootPartition: the partition (slot) we run
+// from, or -1: no partition table (a whole-flash image, as before the slots; no update
+// then). onTrial: the boot ROM started us after an update (try before you buy): we stay only
+// when the C64 confirms us (command $0F) within TRIAL_US of the boot; else a plain reboot,
+// and the boot ROM starts the slot we were updated from.
+int bootPartition = -1;
+volatile bool onTrial;
+constexpr uint64_t TRIAL_US = 30u * 1000 * 1000;
+uint32_t core1StartMs;                  // ms from the boot to core 1's loop (and the watchdog)
+const char* bootErase = "";             // what main() did to the other slot ('i' prints it)
 
 
 // the self-test
@@ -481,6 +496,38 @@ constexpr uint32_t AUDIO_RING_SIZE = 4096;
 constexpr uint32_t AUDIO_TARGET = AUDIO_RING_SIZE / 2;
 alignas(AUDIO_RING_SIZE * 2) uint16_t audioRing[AUDIO_RING_SIZE];
 uint audioDma;
+bool audioDmaOn;                        // set once the audio DMA runs
+
+// Around every flash erase and program (and the boot ROM's buy, which erases): core 1's
+// interrupts off, and the audio DMA paused. The flash's commands go through the QMI's
+// direct mode, behind the APB bridge, and stall it for microseconds at a time; the audio
+// DMA's writes to the PWM (APB too) then wait, and the DMA's one write port with them, so
+// the read answer's hops stop as well: the C64 reads nothing, or our answer a cycle late
+// on its next fetch (that crashed a C128 during updates). Measured with a C64 polling the
+// registers: erase alone and program alone both did it, flash reads and the interrupts
+// off alone didn't. The PWM holds its level meanwhile (the sound is stopped then anyway).
+struct FlashGuard
+{
+    uint32_t irq;
+    bool paused;
+
+    FlashGuard() : irq(save_and_disable_interrupts()), paused(audioDmaOn)
+    {
+        if (paused)
+        {
+            hw_clear_bits(&dma_hw->ch[audioDma].al1_ctrl, DMA_CH0_CTRL_TRIG_EN_BITS);
+            busy_wait_at_least_cycles(100);     // a write already under way ends
+        }
+    }
+    ~FlashGuard()
+    {
+        if (paused)
+            hw_set_bits(&dma_hw->ch[audioDma].al1_ctrl, DMA_CH0_CTRL_TRIG_EN_BITS);
+        restore_interrupts(irq);
+    }
+    FlashGuard(const FlashGuard&) = delete;
+    FlashGuard& operator=(const FlashGuard&) = delete;
+};
 
 // The read path: what the registers read as (core 0 keeps it current), served by PIO1's
 // reader and three DMA channels without the CPU; PIO2's write watcher keeps the bus value
@@ -546,7 +593,8 @@ void fakeRun()
     readTable[0x1b] = &sidRegs.file[0x1b];
 }
 
-// The Ultimate 64's PD-SID detect (1541ultimate, software/u64/sid_device_pdsid.cc): it writes
+// The U64's picosid detection, in the PD-SID's protocol (1541ultimate,
+// software/u64/sid_device_pdsid.cc): it writes
 // 'P' to $D41D and 'D' to $D41E, then reads $D41E ('S' = a PD-SID) and $D41F (bit 0: the
 // chip, 0 = 6581, 1 = 8580), a few microseconds later. Answered in the write interrupt (core
 // 0 learns of writes too late), until the next write. $D41D still reads the bus value, so it
@@ -584,7 +632,11 @@ void fakeIrq()
         const uint32_t w = writePio->rxf[regSm];
         fakeWords = fakeWords + 1;
         fakeLast = w;
-        pdWrite(static_cast<int>((w >> 8) & 31), static_cast<uint8_t>(w));
+        // not in update mode: there 'D' to $D41E starts every data frame, and a frame
+        // ending in 'P' would turn $D41E/$D41F into the detect answer (and back to the
+        // bus value, not the update's answer)
+        if (!fwMode)
+            pdWrite(static_cast<int>((w >> 8) & 31), static_cast<uint8_t>(w));
         if (fake3_write(&fake, static_cast<int>((w >> 8) & 31), static_cast<uint8_t>(w),
                         fakeIs6581, fakeWaves, fakePulldowns))
             fakeRun();
@@ -801,6 +853,13 @@ void RingSink::config(int reg, uint8_t value)
         fwRequest = true;
         return;
     }
+    if (ev == SC_EV_CONFIRM)
+    {
+        sidRegs.showId(FW_ANSWER, SC_CMD_CONFIRM, FW_ST_BUSY);  // until core 1's answer
+        __dmb();
+        fwConfirm = true;
+        return;
+    }
     if (ev == SC_EV_MUTE || ev == SC_EV_UNMUTE)
     {
         audioMuted = ev == SC_EV_MUTE;
@@ -827,29 +886,41 @@ void RingSink::config(int reg, uint8_t value)
     mailbox.count[ev & 7] = mailbox.count[ev & 7] + 1;
 }
 
-// The saved settings: a log in the flash's second-to-last sector (the PD-SID's RP2354A has
-// 2 MB). The last sector is left alone (the original firmware's settings may live there, so
-// restoring it finds them). Our image ends
-// below 400 KB. All code runs from RAM, so programming the flash doesn't stop core 0;
-// core 1 waits for it (a page: ~1 ms; an erase, when the sector is full: ~50 ms).
-constexpr uint32_t SETTINGS_OFFSET = 2u * 1024 * 1024 - 2 * FLASH_SECTOR_SIZE;
+// The flash as stored (the PD-SID's RP2354A has 2 MB), whatever slot we run from. Booted from
+// a partition, the boot ROM maps only that partition at 0x10000000 (QMI ATRANS0-3, as big as
+// the partition) and a read past it is a bus fault: so the settings sector and the other
+// slot are read through window 1 (0x10400000), which mapRawFlash maps to the whole flash
+// from offset 0. Without a partition table the same window works too. Writes
+// (flash_range_*) take flash offsets and need no window.
+constexpr uint32_t FLASH_BYTES = 2u * 1024 * 1024;
+constexpr uintptr_t FLASH_RAW = XIP_NOCACHE_NOALLOC_BASE + 0x400000;
+
+void mapRawFlash()
+{
+    qmi_hw->atrans[1] = (0u << QMI_ATRANS1_BASE_LSB) |
+                        ((FLASH_BYTES / FLASH_SECTOR_SIZE) << QMI_ATRANS1_SIZE_LSB);
+}
+
+// The saved settings: a log in the flash's second-to-last sector. The last sector is left
+// alone (the original firmware's settings may live there, so restoring it finds them). All
+// code runs from RAM, so programming the flash doesn't stop core 0; core 1 waits for it (a
+// page: ~1 ms; an erase, when the sector is full: ~50 ms).
+constexpr uint32_t SETTINGS_OFFSET = FLASH_BYTES - 2 * FLASH_SECTOR_SIZE;
 
 void settingsProgram(void*, uint32_t off, const uint8_t page[SL_PAGE])
 {
-    const uint32_t irq = save_and_disable_interrupts();
+    FlashGuard guard;
     flash_range_program(SETTINGS_OFFSET + off, page, SL_PAGE);
-    restore_interrupts(irq);
 }
 
 void settingsErase(void*)
 {
-    const uint32_t irq = save_and_disable_interrupts();
+    FlashGuard guard;
     flash_range_erase(SETTINGS_OFFSET, FLASH_SECTOR_SIZE);
-    restore_interrupts(irq);
 }
 
 const sl_flash settingsFlash = {
-    reinterpret_cast<const uint8_t*>(XIP_NOCACHE_NOALLOC_BASE + SETTINGS_OFFSET),
+    reinterpret_cast<const uint8_t*>(FLASH_RAW + SETTINGS_OFFSET),
     settingsProgram, settingsErase, nullptr,
 };
 
@@ -1475,35 +1546,73 @@ static inline int32_t softLimit(int32_t x, int32_t room)
 
 // ---- the firmware update, core 1's part (see fwMode) ----
 
-// Where the image goes: for now a staging area above our own image, below the settings
-// (no partition table yet: the board boots what it booted before, and the image is only
-// checked in place). docs/firmware-update.md has the A/B slots that come next.
-constexpr uint32_t FW_AREA_BASE = 0x0ff000;
-constexpr uint32_t FW_AREA_LIMIT = 0x1fc000;
-static_assert(FW_AREA_LIMIT <= SETTINGS_OFFSET, "the update area reaches the settings");
+// Where the image goes: the other slot of the boot ROM's A/B pair (the partition table,
+// docs/firmware-update.md). Nothing in our own slot is touched.
 static_assert(sizeof(fw_update) + FW_FRAME_MAX + 8 <= sizeof(BuiltBlock),
               "the update's buffers don't fit in the profile's tables");
 
 // the flash operations (from RAM, interrupts off: as the settings log's)
 int fwErase(void*, uint32_t offset)
 {
-    const uint32_t irq = save_and_disable_interrupts();
+    FlashGuard guard;
     flash_range_erase(offset, FLASH_SECTOR_SIZE);
-    restore_interrupts(irq);
     return 0;
 }
 
 int fwProgram(void*, uint32_t offset, const uint8_t* data)
 {
-    const uint32_t irq = save_and_disable_interrupts();
+    FlashGuard guard;
     flash_range_program(offset, data, FLASH_SECTOR_SIZE);
-    restore_interrupts(irq);
     return 0;
 }
 
 void fwRead(void*, uint32_t offset, uint8_t* data, uint32_t n)
 {
-    std::memcpy(data, reinterpret_cast<const void*>(XIP_NOCACHE_NOALLOC_BASE + offset), n);
+    std::memcpy(data, reinterpret_cast<const void*>(FLASH_RAW + offset), n);
+}
+
+// Partition p's flash range [start, end) from the boot ROM's table; false if there's none
+bool partitionRange(int p, uint32_t& start, uint32_t& end)
+{
+    if (p < 0)
+        return false;
+    constexpr uint32_t want = PT_INFO_PARTITION_LOCATION_AND_FLAGS | PT_INFO_SINGLE_PARTITION;
+    uint32_t info[3];
+    const int words = rom_get_partition_table_info(info, 3, want | (uint32_t(p) << 24));
+    if (words != 3 || info[0] != (PT_INFO_PARTITION_LOCATION_AND_FLAGS | PT_INFO_SINGLE_PARTITION))
+        return false;
+    const uint32_t first = (info[1] & PICOBIN_PARTITION_LOCATION_FIRST_SECTOR_BITS) >>
+                           PICOBIN_PARTITION_LOCATION_FIRST_SECTOR_LSB;
+    const uint32_t last = (info[1] & PICOBIN_PARTITION_LOCATION_LAST_SECTOR_BITS) >>
+                          PICOBIN_PARTITION_LOCATION_LAST_SECTOR_LSB;
+    start = first * FLASH_SECTOR_SIZE;
+    end = (last + 1) * FLASH_SECTOR_SIZE;
+    return end > start;
+}
+
+// The other slot of p's A/B pair, or -1
+int otherSlot(int p)
+{
+    if (p < 0)
+        return -1;
+    const int b = rom_get_b_partition(uint(p));     // p is an A: its B
+    if (b >= 0)
+        return b;
+    for (int a = 0; a < 16; a++)                    // p is a B: the A that has it
+        if (a != p && rom_get_b_partition(uint(a)) == p)
+            return a;
+    return -1;
+}
+
+// The slot an update goes to: [start, end), checked against our own slot and the settings;
+// false if there's none
+bool updateSlot(uint32_t& start, uint32_t& end)
+{
+    uint32_t ownStart, ownEnd;
+    if (!partitionRange(bootPartition, ownStart, ownEnd) ||
+        !partitionRange(otherSlot(bootPartition), start, end))
+        return false;
+    return end <= SETTINGS_OFFSET && (end <= ownStart || start >= ownEnd);
 }
 
 void fwAnswer(uint8_t number, uint8_t status)
@@ -1514,18 +1623,243 @@ void fwAnswer(uint8_t number, uint8_t status)
     fwAnswerSeq = fwAnswerSeq + 1;
 }
 
-[[noreturn]] void fwReboot(const char* why)
+// A reboot. slot: a flash update boot into the slot that starts there (the new image,
+// on trial); 0: a plain reboot (the boot ROM picks: never an image still on trial).
+[[noreturn]] void fwReboot(const char* why, uint32_t slot = 0)
 {
-    printf("# update: %s: rebooting\n", why);
+    printf("# %s: rebooting%s\n", why, slot ? " into the new image (on trial)" : "");
     const absolute_time_t until = make_timeout_time_ms(100);    // the line out over USB
     while (absolute_time_diff_us(get_absolute_time(), until) > 0)
     {
         tud_task();
         textPump();
     }
+    if (slot)
+        rom_reboot(REBOOT2_FLAG_REBOOT_TYPE_FLASH_UPDATE | REBOOT2_FLAG_NO_RETURN_ON_SUCCESS, 10,
+                   XIP_BASE + slot, 0);
     watchdog_reboot(0, 0, 0);       // a plain reboot (not the hang's BOOTSEL)
     for (;;)
         tight_loop_contents();
+}
+
+// The other slot unbootable: its first sector erased (the boot ROM looks for an image only
+// in a slot's first 4 KB), unless it is erased already. Returns what it found.
+const char* eraseOtherSlot()
+{
+    uint32_t start, end;
+    if (!partitionRange(otherSlot(bootPartition), start, end))
+        return "no other slot";
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(FLASH_RAW + start);
+    for (uint32_t i = 0; i < FLASH_SECTOR_SIZE; i++)
+        if (p[i] != 0xff)
+        {
+            fwErase(nullptr, start);
+            return "erased now";
+        }
+    return "erased already";
+}
+
+// Console 'F' (a test): the update's flash work without an update, for `seconds`: rounds
+// of four sector erases, writes and read-backs (an update's heaviest frame, D 7) in the
+// free sector between the slots and the settings, ~40 ms apart. The sound stops meanwhile
+// (core 1). For the C64 crash during updates: a C64 polling the registers meanwhile.
+// A test SM that watches Φ2 for short phases: each high or low phase shorter than ~210 ns
+// (64 cycles; a real one is ~490 ns) pushes a word: 0 = a short high, ~0 = a short low.
+struct GlitchWatch
+{
+    PIO pio = nullptr;
+    int sm = -1;
+    uint offset = 0;
+    uint8_t length = 0;
+    uint32_t shortHigh = 0, shortLow = 0;
+
+    bool start()
+    {
+        uint16_t prog[15];
+        int i = 0;
+        const uint top = 0, hi = 2, hic = 4, lo = 7, shortHi = 10, shortLo = 12;
+        prog[i++] = (uint16_t)pio_encode_wait_gpio(true, PIN_PHI2);          // 0 top
+        prog[i++] = (uint16_t)pio_encode_set(pio_x, 15);                      // 1
+        prog[i++] = (uint16_t)pio_encode_jmp_pin(hic);                        // 2 hi
+        prog[i++] = (uint16_t)pio_encode_jmp(shortHi);                        // 3
+        prog[i++] = (uint16_t)(pio_encode_jmp_x_dec(hi) | pio_encode_delay(2)); // 4 hic
+        prog[i++] = (uint16_t)pio_encode_wait_gpio(false, PIN_PHI2);         // 5
+        prog[i++] = (uint16_t)pio_encode_set(pio_x, 15);                      // 6
+        prog[i++] = (uint16_t)pio_encode_jmp_pin(shortLo);                    // 7 lo
+        prog[i++] = (uint16_t)(pio_encode_jmp_x_dec(lo) | pio_encode_delay(2)); // 8
+        prog[i++] = (uint16_t)pio_encode_jmp(top);                            // 9
+        prog[i++] = (uint16_t)pio_encode_push(false, false);                  // 10 shortHi
+        prog[i++] = (uint16_t)pio_encode_jmp(top);                            // 11
+        prog[i++] = (uint16_t)pio_encode_mov_not(pio_isr, pio_null);         // 12 shortLo
+        prog[i++] = (uint16_t)pio_encode_push(false, false);                  // 13
+        prog[i++] = (uint16_t)pio_encode_jmp(top);                            // 14
+        pio_program_t program = {};
+        program.instructions = prog;
+        program.length = (uint8_t)i;
+        program.origin = -1;
+        for (PIO p : { pio0, pio1, pio2 })
+            if (pio_can_add_program(p, &program))
+            {
+                sm = pio_claim_unused_sm(p, false);
+                if (sm < 0)
+                    continue;
+                pio = p;
+                offset = pio_add_program(p, &program);
+                length = program.length;
+                break;
+            }
+        if (!pio)
+            return false;
+        pio_sm_config c = pio_get_default_sm_config();
+        sm_config_set_wrap(&c, offset, offset + program.length - 1);
+        sm_config_set_jmp_pin(&c, PIN_PHI2);
+        sm_config_set_fifo_join(&c, PIO_FIFO_JOIN_RX);
+        pio_sm_init(pio, (uint)sm, offset, &c);
+        pio_sm_set_enabled(pio, (uint)sm, true);
+        return true;
+    }
+    void drain()
+    {
+        while (!pio_sm_is_rx_fifo_empty(pio, (uint)sm))
+            (pio_sm_get(pio, (uint)sm) ? shortLow : shortHigh)++;
+    }
+};
+
+constexpr uint32_t CHURN_SECTOR = 0x1fc000;
+static_assert(CHURN_SECTOR + FLASH_SECTOR_SIZE <= SETTINGS_OFFSET, "the churn hits the settings");
+// mode: 'F' all, 'G' none (core 1's interrupts off as long), 'E' erase only, 'W' write only,
+// 'R' the read-back only
+void flashChurn(uint32_t seconds, char mode = 'F')
+{
+    const bool noFlash = mode == 'G';
+    uint8_t* data = static_cast<uint8_t*>(std::malloc(2 * FLASH_SECTOR_SIZE));
+    if (!data)
+    {
+        printf("# flash churn: no memory\n");
+        return;
+    }
+    uint8_t* check = data + FLASH_SECTOR_SIZE;
+    uint32_t rounds = 0, bad = 0;
+    GlitchWatch glitch;
+    if (!glitch.start())
+        printf("# flash churn: no room for the PHI2 watch\n");
+    // a second without flash work first: the baseline
+    uint32_t baseHigh = 0, baseLow = 0;
+    if (glitch.pio)
+    {
+        const absolute_time_t base = make_timeout_time_ms(1000);
+        while (absolute_time_diff_us(get_absolute_time(), base) > 0)
+            glitch.drain();
+        baseHigh = glitch.shortHigh;
+        baseLow = glitch.shortLow;
+        glitch.shortHigh = glitch.shortLow = 0;
+    }
+    const absolute_time_t until = make_timeout_time_ms(seconds * 1000);
+    printf("# flash churn: %lu s at %06lx\n", (unsigned long)seconds, (unsigned long)CHURN_SECTOR);
+    while (absolute_time_diff_us(get_absolute_time(), until) > 0)
+    {
+        for (int s = 0; s < 4; s++)
+        {
+            for (uint32_t i = 0; i < FLASH_SECTOR_SIZE; i++)
+                data[i] = uint8_t(i * 7 + rounds * 13 + s);
+            if (noFlash)
+            {
+                // 'G': the same time with core 1's interrupts off, but no flash
+                const uint32_t irq = save_and_disable_interrupts();
+                busy_wait_us_32(45000);
+                restore_interrupts(irq);
+                continue;
+            }
+            if (mode == 'F' || mode == 'E')
+                fwErase(nullptr, CHURN_SECTOR);
+            if (glitch.pio)
+                glitch.drain();
+            if (mode == 'F' || mode == 'W')
+                fwProgram(nullptr, CHURN_SECTOR, data);
+            if (glitch.pio)
+                glitch.drain();
+            if (mode == 'R')
+                for (int k = 0; k < 40; k++)    // ~as long as an erase
+                    fwRead(nullptr, CHURN_SECTOR, check, FLASH_SECTOR_SIZE);
+            if (mode == 'F' || mode == 'R')
+                fwRead(nullptr, CHURN_SECTOR, check, FLASH_SECTOR_SIZE);
+            if (mode == 'F' && std::memcmp(data, check, FLASH_SECTOR_SIZE) != 0)
+                bad++;
+        }
+        rounds++;
+        watchdog_update();
+        const absolute_time_t pause = make_timeout_time_ms(40);
+        while (absolute_time_diff_us(get_absolute_time(), pause) > 0)
+        {
+            tud_task();
+            textPump();
+            if (glitch.pio)
+                glitch.drain();
+        }
+    }
+    fwErase(nullptr, CHURN_SECTOR);
+    std::free(data);
+    if (glitch.pio)
+    {
+        glitch.drain();
+        pio_sm_set_enabled(glitch.pio, (uint)glitch.sm, false);
+        pio_sm_unclaim(glitch.pio, (uint)glitch.sm);
+        pio_program_t used = {};
+        used.length = glitch.length;
+        used.origin = -1;
+        pio_remove_program(glitch.pio, &used, glitch.offset);
+        printf("# flash churn: short PHI2 phases (at least; the FIFO holds 8): baseline 1 s high %lu "
+               "low %lu; during the churn high %lu low %lu\n", (unsigned long)baseHigh,
+               (unsigned long)baseLow, (unsigned long)glitch.shortHigh,
+               (unsigned long)glitch.shortLow);
+    }
+    printf("# flash churn: %lu rounds (%lu sectors), %lu read back wrong\n", (unsigned long)rounds,
+           (unsigned long)(rounds * 4), (unsigned long)bad);
+}
+
+// Command $0F: keep the firmware on trial. The boot ROM's explicit buy clears the image's
+// try-before-you-buy flag (4 KB of work space, from the heap) and the old slot becomes
+// unbootable: its first sector is erased (here, if the boot ROM didn't), so this slot is
+// the one that boots from now on. Answers FW_ANSWER, $0F, the status: DONE, NOT_TRIAL (no
+// partition table: NO_SLOTS), FLASH (the buy failed).
+void runConfirm()
+{
+    fwConfirm = false;
+    uint8_t st;
+    if (bootPartition < 0)
+        st = FW_ST_NO_SLOTS;
+    else if (!onTrial)
+        st = FW_ST_NOT_TRIAL;
+    else
+    {
+        st = FW_ST_FLASH;
+        void* work = std::malloc(4096);             // word-aligned (malloc: 8)
+        int rc = -1;
+        if (work)
+        {
+            const auto buy = reinterpret_cast<rom_explicit_buy_fn>(
+                rom_func_lookup(ROM_FUNC_EXPLICIT_BUY));
+            {
+                FlashGuard guard;               // all our code is in RAM
+                rc = buy(static_cast<uint8_t*>(work), 4096);
+            }
+            std::free(work);
+            mapRawFlash();          // (in case the boot ROM's flash code reset the windows)
+        }
+        if (rc == 0)
+        {
+            onTrial = false;
+            st = FW_ST_DONE;
+            printf("# confirmed: slot %d stays; the old slot's first sector: %s\n",
+                   bootPartition, eraseOtherSlot());
+        }
+        else
+            printf("# confirm: the boot ROM's buy failed (%d)\n", rc);
+    }
+#if PICOSID_BOOTSEL_FALLBACK
+    watchdog_enable(2000, true);    // the buy turns the watchdog off
+#endif
+    fwAnswer(SC_CMD_CONFIRM, st);
 }
 
 // Update mode: never returns. level: the PWM level the output holds (silence).
@@ -1537,20 +1871,26 @@ void fwAnswer(uint8_t number, uint8_t status)
     // don't read them): the update's buffers go there
     fw_update* u = reinterpret_cast<fw_update*>(&built);
     const fw_flash ops{ nullptr, fwErase, fwProgram, fwRead };
-    fw_update_init(u, &ops, FW_AREA_BASE, FW_AREA_LIMIT);
     fwRx.buf = reinterpret_cast<uint8_t*>(&built) + ((sizeof(fw_update) + 7) & ~size_t(7));
-    const uint32_t imageEnd = uint32_t(reinterpret_cast<uintptr_t>(&__flash_binary_end) - XIP_BASE);
-    printf("# update mode: the sound is off; the image goes to flash %06lx-%06lx (ours ends at "
-           "%06lx)\n", (unsigned long)FW_AREA_BASE, (unsigned long)FW_AREA_LIMIT,
-           (unsigned long)imageEnd);
-    if (imageEnd > FW_AREA_BASE)
-    {
-        fwAnswer(0, FW_ST_FLASH);   // can't be: our own image would be overwritten
-        fwReboot("our image reaches the update area");
-    }
+    // refused (no slot to write, or on trial: the old slot is the only good image then):
+    // every frame gets that answer, until the C64 sends 'R'
+    uint32_t slotStart = 0, slotEnd = 0;
+    uint8_t refused = 0;
+    if (!updateSlot(slotStart, slotEnd))
+        refused = FW_ST_NO_SLOTS;
+    else if (onTrial)
+        refused = FW_ST_TRIAL;
+    else
+        fw_update_init(u, &ops, slotStart, slotEnd);
+    if (refused)
+        printf("# update mode refused: %s\n", refused == FW_ST_NO_SLOTS ?
+               "no partition table (install it over USB once)" : "this firmware is on trial");
+    else
+        printf("# update mode: the sound is off; the image goes to slot %d, flash %06lx-%06lx\n",
+               otherSlot(bootPartition), (unsigned long)slotStart, (unsigned long)slotEnd);
     __dmb();
     fwRx.state = FW_RX_IDLE;
-    fwAnswer(0, FW_ST_READY);
+    fwAnswer(0, refused ? refused : FW_ST_READY);
     uint32_t lastBeat = core0Beat;
     absolute_time_t beatSeen = get_absolute_time(), lastFrame = beatSeen;
     for (;;)
@@ -1567,9 +1907,9 @@ void fwAnswer(uint8_t number, uint8_t status)
         tud_task();
         textPump();
         if (fwResetSeen)
-            fwReboot("the C64 was reset");
+            fwReboot("update: the C64 was reset");
         if (absolute_time_diff_us(lastFrame, t) > 60000000)
-            fwReboot("no frame for 60 s");
+            fwReboot("update: no frame for 60 s");
         if (fwRx.state != FW_RX_FULL)
             continue;
         __dmb();
@@ -1579,10 +1919,12 @@ void fwAnswer(uint8_t number, uint8_t status)
         {
             fwAnswer(number, FW_ST_OK);
             fw_rx_release(&fwRx);
-            fwReboot("the C64 asked");
+            // the image complete and checked: into it, on trial
+            const bool done = !refused && u->ended && u->endStatus == FW_ST_DONE;
+            fwReboot("update: the C64 asked", done ? slotStart : 0);
         }
         const uint32_t t0 = time_us_32();
-        const int st = fw_update_frame(u, kind, fwRx.buf, length);
+        const int st = refused ? refused : fw_update_frame(u, kind, fwRx.buf, length);
         fwAnswer(number, uint8_t(st));
         fw_rx_release(&fwRx);
         lastFrame = get_absolute_time();
@@ -1592,7 +1934,7 @@ void fwAnswer(uint8_t number, uint8_t status)
                (unsigned long)u->written);
         if (st == FW_ST_DONE)
             printf("# update: the image is in the flash at %06lx, %lu bytes, CRC-32 %08lx: checked\n",
-                   (unsigned long)FW_AREA_BASE, (unsigned long)u->header.rawLength,
+                   (unsigned long)slotStart, (unsigned long)u->header.rawLength,
                    (unsigned long)u->header.rawCrc);
     }
 }
@@ -1629,6 +1971,7 @@ void core1Main()
         channel_config_set_dreq(&dc, pwm_get_dreq(slice));
         dma_channel_configure(audioDma, &dc, &pwm_hw->slice[slice].cc, audioRing,
                               dma_encode_endless_transfer_count(), true);
+        audioDmaOn = true;
     }
     pwm_init(slice, &pc, true);
     uint32_t audioWrite = AUDIO_TARGET;     // the next level's index (counts on)
@@ -1773,6 +2116,7 @@ void core1Main()
 #if PICOSID_BOOTSEL_FALLBACK
     absolute_time_t nextBeatCheck = make_timeout_time_ms(100);
     uint32_t lastBeat = 0;
+    core1StartMs = to_ms_since_boot(get_absolute_time());
     watchdog_enable(2000, true);    // 2 s; paused while a debugger halts the cores
 #endif
     uint32_t lastStalls = 0, lastWaits = 0, lastDropped = 0;
@@ -2004,6 +2348,10 @@ void core1Main()
         }
         if (fwRequest)
             runUpdate(audioLast);
+        if (fwConfirm)
+            runConfirm();
+        if (onTrial && time_us_64() > TRIAL_US)
+            fwReboot("not confirmed within 30 s: back to the firmware we had");
 #if PICOSID_BOOTSEL_FALLBACK
         // a fresh flash that never got USB up: back to BOOTSEL for the next one. Only on
         // the first boot after a UF2 copy, so the C64 without a PC (or a PC that sleeps)
@@ -2023,8 +2371,25 @@ void core1Main()
         }
 #endif
         const int key = getchar_timeout_us(0);
+        if (key == 'F' || key == 'G' || key == 'E' || key == 'W' || key == 'R')
+            flashChurn(60, key);
         if (key == 'i')
         {
+            printf("# boot: %s%s\n", bootPartition < 0 ? "no partition table" :
+                   otherSlot(bootPartition) < 0 ? "a partition (not an A/B pair)" :
+                   bootPartition < otherSlot(bootPartition) ? "slot A" : "slot B",
+                   onTrial ? ", on trial (not confirmed yet)" : "");
+            {
+                boot_info_t bi{};
+                const bool got = rom_get_boot_info(&bi);
+                // the boot ROM's word: diagnostic partition, boot type, partition, TBYB flags
+                printf("# boot info:%s word %08lx diagnostic %08lx params %08lx %08lx\n",
+                       got ? "" : " (none)", (unsigned long)bi.boot_word,
+                       (unsigned long)bi.boot_diagnostic, (unsigned long)bi.reboot_params[0],
+                       (unsigned long)bi.reboot_params[1]);
+            }
+            printf("# boot: core 1 started %lu ms after the boot%s%s\n",
+                   (unsigned long)core1StartMs, *bootErase ? "; the other slot: " : "", bootErase);
             if ((lastFault[0] >> 16) == 0xfa17)
                 printf("# last fault: core %lu, exc_return %02lx, PC %08lx, LR %08lx, CFSR %08lx, "
                        "BFAR %08lx, HFSR %08lx\n", (unsigned long)((lastFault[0] >> 8) & 0xff),
@@ -2388,6 +2753,22 @@ int main()
         lastFault[i] = watchdog_hw->scratch[i];
     lastFault[4] = watchdog_hw->scratch[5];
     lastFault[5] = watchdog_hw->scratch[6];
+    // the slot we run from, and the trial (try before you buy, after an update)
+    {
+        boot_info_t bi;
+        if (rom_get_boot_info(&bi))
+        {
+            bootPartition = bi.partition;
+            onTrial = !(bi.tbyb_and_update_info & 0x80) &&
+                      (bi.tbyb_and_update_info & BOOT_TBYB_AND_UPDATE_FLAG_BUY_PENDING);
+        }
+    }
+    mapRawFlash();
+    // Started after a UF2 copy over USB (a flash update boot, not on trial): this image
+    // stays, the other slot's is made unbootable. (With no versions in the images, the boot
+    // ROM's own erase on such a boot isn't certain.)
+    if (bootPartition >= 0 && !onTrial && rom_get_last_boot_type() == BOOT_TYPE_FLASH_UPDATE)
+        bootErase = eraseOtherSlot();
 #if PICOSID_BOOTSEL_FALLBACK
     // The watchdog timed out (a core hung or crashed): wait in BOOTSEL for a new firmware.
     // Only a timeout counts (the TIMER reason), with the magic our watchdog_enable left in
@@ -2400,11 +2781,17 @@ int main()
     const bool bootCrash = watchdog_hw->scratch[7] == 0xb00c7a54u;
     watchdog_hw->scratch[4] = 0;
     watchdog_hw->scratch[7] = 0;
-    if (bootCrash)
-        reset_usb_boot(0, 0);
-    justFlashed = rom_get_last_boot_type() == BOOT_TYPE_FLASH_UPDATE;
-    if (hung)
-        reset_usb_boot(0, 0);
+    // With the slots none of this: a board in a closed case must never wait in BOOTSEL. A
+    // hang or a crash of an image on trial is a plain reboot, and the boot ROM starts the
+    // old slot (a hang: our watchdog; a crash: picosidFault).
+    if (bootPartition < 0)
+    {
+        if (bootCrash)
+            reset_usb_boot(0, 0);
+        justFlashed = rom_get_last_boot_type() == BOOT_TYPE_FLASH_UPDATE;
+        if (hung)
+            reset_usb_boot(0, 0);
+    }
 #endif
     // cleared only now: a boot crash's record survives BOOTSEL, for the next firmware's 'i'
     watchdog_hw->scratch[0] = 0;

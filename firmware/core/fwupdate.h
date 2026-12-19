@@ -62,6 +62,11 @@ enum
     FW_ST_NO_HEADER = 0xa9,         /* data before a header */
     FW_ST_DONE = 0xaa,              /* the end: the image is in the flash and checked */
     FW_ST_KIND = 0xab,              /* an unknown frame kind */
+    /* update mode refused (the answer instead of READY; the board waits for 'R') */
+    FW_ST_NO_SLOTS = 0xac,          /* no partition table: no slot to write (USB once) */
+    FW_ST_TRIAL = 0xad,             /* this firmware is on trial: confirm it first */
+    /* the confirm command ($0F) */
+    FW_ST_NOT_TRIAL = 0xae,         /* nothing to confirm: this firmware isn't on trial */
 };
 
 /* the header frame's data (little-endian) */

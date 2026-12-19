@@ -187,6 +187,8 @@ static int run(sidconfig *c, uint8_t cmd, uint8_t v)
         return SC_EV_POT;
     case SC_CMD_UPDATE:
         return v == SC_UPDATE_MAGIC ? SC_EV_UPDATE : SC_EV_NONE;
+    case SC_CMD_CONFIRM:
+        return v == SC_CONFIRM_MAGIC ? SC_EV_CONFIRM : SC_EV_NONE;
     case SC_CMD_DEFAULTS:
         if (v != SC_DEFAULTS_MAGIC)
             return SC_EV_NONE;

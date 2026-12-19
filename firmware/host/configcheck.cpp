@@ -69,6 +69,8 @@ void protocol()
     check(send(c, SC_CMD_MUTE, 2) == SC_EV_NONE, "mute out of range");
     check(send(c, SC_CMD_UPDATE, SC_UPDATE_MAGIC) == SC_EV_UPDATE, "update mode");
     check(send(c, SC_CMD_UPDATE, 0x54) == SC_EV_NONE, "update mode: a wrong value");
+    check(send(c, SC_CMD_CONFIRM, SC_CONFIRM_MAGIC) == SC_EV_CONFIRM, "confirm");
+    check(send(c, SC_CMD_CONFIRM, SC_UPDATE_MAGIC) == SC_EV_NONE, "confirm: a wrong value");
     // command $08: show a setting
     send(c, SC_CMD_PROFILE, 7);
     send(c, 0x14, 0x34);

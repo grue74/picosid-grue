@@ -54,6 +54,7 @@ From BASIC (profile 3):
 | $0C | 25-N | The 8580's default profile (8580 profiles only). If the model is 8580, it plays now. |
 | $0D | -10..+10 | Paddle range trim (a signed byte: $F6-$FF are -10..-1): about 2% of the paddle scale a step, both axes, any POT mode. Up: 255 comes sooner in the turn; down: later. Saved with $02. |
 | $0E | $55 | Firmware update mode (docs/firmware-update.md): the sound stops and $D41D-$D41F carry the update's frames until the board reboots. |
+| $0F | $5A | Confirm the firmware on trial (after an update; docs/firmware-update.md): it stays. The answer: `U`, $0F, a status (DONE $AA, not on trial $AE). |
 | $10-$17 | 0-255 | Calibration, 16-bit raw values, low byte first: $10/$11 X min, $12/$13 X max, $14/$15 Y min, $16/$17 Y max. A value pair applies when its high byte is written. |
 | $7F | $5A | Defaults: back to the firmware's defaults (not saved until $02). |
 

@@ -1,8 +1,10 @@
 ; picoflash: the picosid firmware update from a C64 or C128 (docs/firmware-update.md).
 ;
-; Reads the update file PICOSID.UPD (tools/mkupdate.py: the frames, as they're sent) from
-; the drive picoflash was loaded from, one frame at a time with the KERNAL, and sends each
-; frame to the board over the SID registers: the frame's kind to $D41E, its bytes to $D41D.
+; Loads the update in parts, PICOSID.UPD1, PICOSID.UPD2, ... (tools/mkupdate.py --parts: the
+; frames, as they're sent, up to 41 KB a part) with the KERNAL's LOAD from the drive
+; picoflash was loaded from (so a fast loader speeds it up: JiffyDOS, DolphinDOS, IDE64),
+; and sends each part's frames to the board over the SID registers: the frame's kind to
+; $D41E, its bytes to $D41D.
 ; The board answers on $D41D-$D41F: 'U', the frame number's low byte, a status ($A0-$AF).
 ; OK: the next frame. A CRC error or no answer: the same frame again (MAX_TRIES times at
 ; most). DONE (the end frame's answer): the image is in the board's flash and checked. Then
@@ -22,6 +24,10 @@
         .weak
 NO_BOARD = 0                    ; -D NO_BOARD=1: the test build
 TEST_BASE = $d400               ; and the base it uses (-D TEST_BASE=$d420: set_base's test)
+FAKE_CRC = 0                    ; the test build, -D FAKE_CRC=n: data frame n-1 gets two CRC
+                                ; errors (its part is loaded again; the dump has it 3 times)
+NO_CONFIRM = 0                  ; -D NO_CONFIRM=1: a test build that never confirms (the
+                                ; board must go back to the old firmware within 30 s)
 AUTO = 0                        ; -D AUTO=1: unattended (yes by itself, drive 8, back to
                                 ; BASIC at the end; more than one board: stops)
         .endweak
@@ -37,14 +43,10 @@ VIC_BG      = $d021
 JIFFY_LO    = $a2               ; the KERNAL's jiffy clock, low byte (60 Hz)
 DEVICE      = $ba               ; the last device used: the drive picoflash came from
 
-READST      = $ffb7
 SETLFS      = $ffba
+LOAD        = $ffd5             ; A = 0: load; X/Y: the address (secondary address 0)
 SETNAM      = $ffbd
-OPEN        = $ffc0
-CLOSE       = $ffc3
-CHKIN       = $ffc6
 CLRCHN      = $ffcc
-CHRIN       = $ffcf
 CHROUT      = $ffd2
 GETIN       = $ffe4
 PLOT        = $fff0             ; carry clear: the cursor to row X, column Y
@@ -54,6 +56,8 @@ LINPRT      = $bdcd             ; BASIC ROM: prints the number A (high) / X (low
 CMD_MUTE     = $09              ; 1: the output fades out
 CMD_UPDATE   = $0e              ; with UPDATE_MAGIC: update mode
 UPDATE_MAGIC = $55
+CMD_CONFIRM  = $0f              ; with CONFIRM_MAGIC: keep the new firmware (on trial)
+CONFIRM_MAGIC = $5a
 ANSWER_SIGN  = $50              ; 'P' in ASCII: the identify answer's first byte
 
 ; the update protocol (firmware/core/fwupdate.h)
@@ -63,6 +67,7 @@ ST_BUSY      = $a1
 ST_OK        = $a2
 ST_CRC       = $a3
 ST_DONE      = $aa
+ST_NOT_TRIAL = $ae              ; confirm: the firmware running isn't on trial (the old one)
 ST_LAST      = $af
 KIND_HEADER  = $48              ; 'H', 'D', 'E', 'R' in ASCII
 KIND_DATA    = $44
@@ -74,8 +79,23 @@ MAX_TRIES    = 8                ; sends of one frame before giving up
 QUICK_WAIT   = 60               ; jiffies for an answer to come (any, BUSY too: 1 s)
 BUSY_WAIT    = 900              ; jiffies the board may stay BUSY (15 s: the end's checks)
 
-FILE_LFN     = 2                ; the update file's logical file number and channel
-FILE_SA      = 2
+FILE_LFN     = 2                ; the parts' logical file number
+FILE_SA      = 0                ; LOAD to PART_BUF (not the file's own address)
+LOAD_TRIES   = 3                ; LOADs of one part before giving up
+
+; A part in memory: "PU", its number (1-), the parts' count, the image's CRC-32 (as in the
+; header frame: a part of another update is refused), the frames' length (2 bytes: LOAD's
+; end address must agree, so a part cut short is caught), then whole frames. Loaded at
+; PART_BUF (the first page after frame_buf); it may reach PART_TOP (the I/O). $A000-$BFFF
+; is RAM under the BASIC ROM: read with the ROM banked out. mkupdate.py's PART_MAX must
+; stay within PART_TOP - PART_BUF (checked below).
+PART_BUF     = (frame_buf + FRAME_MAX + 2 + 255) & $ff00
+PART_TOP     = $d000
+PART_MAX     = 41 * 1024        ; mkupdate.py --parts: the biggest part, its head included
+PART_HEAD    = 10
+PART_SIGN0   = $50              ; 'P', 'U' in ASCII
+PART_SIGN1   = $55
+CPU_PORT     = $01              ; bit 0 clear: the BASIC ROM out (RAM at $A000-$BFFF)
 
 ; colours (PETSCII control codes)
 WHITE   = 5
@@ -92,13 +112,9 @@ SCREEN      = $0400
 COLORRAM    = $d800
 BAR_LINE    = (PROGRESS_ROW + 1) * 40      ; screen offsets
 STATUS_LINE = (PROGRESS_ROW + 2) * 40
-DOTS_COL    = 24                ; the status line's dots: one a 256 bytes read (16 a frame)
-DOTS_MAX    = 16
 BAR_DONE    = $a0               ; screen codes: a reverse space, a dot
 BAR_TODO    = $2e
-SCR_DOT     = $2e
 BAR_COLOR   = 13                ; light green
-DOT_COLOR   = 15                ; light grey
 
 ;---------------------------------------------------------------- the board's address
 
@@ -137,8 +153,13 @@ basic_end
 
 ; Finds the board, opens the update file and shows what's in it, asks, then sends it.
 start
-        lda #0
-        sta C128_SPEED          ; 1 MHz on a C128 (C64 mode)
+        ; a C128 (C64 mode): 1 MHz, only its bit 0 cleared (a C64 reads $FF there: left alone)
+        lda C128_SPEED
+        cmp #$ff
+        beq +
+        and #$fe
+        sta C128_SPEED
++       lda #0
         sta VIC_BORDER
         sta VIC_BG
         lda #<t_title
@@ -173,25 +194,18 @@ start
         jsr set_base
 .endif
 
-        ; step 2: the update file, its header frame
-        lda #FILE_LFN
-        ldx DEVICE
-        ldy #FILE_SA
-        jsr SETLFS
-        lda #file_name_end - file_name
-        ldx #<file_name
-        ldy #>file_name
-        jsr SETNAM
-        jsr OPEN
-        bcs _no_file
+        ; step 2: the update's first part, its header frame
         jsr read_frame
         bcs _no_file
         lda frame_head
         cmp #KIND_HEADER
         bne _no_file
-        ldx #3                  ; the magic "PSFW"
+        ldx #3                  ; the magic "PSFW", and the image's CRC as part 1 says
 -       lda frame_buf,x
         cmp magic,x
+        bne _no_file
+        lda frame_buf+12,x
+        cmp image_crc,x
         bne _no_file
         dex
         bpl -
@@ -236,11 +250,17 @@ update
         jsr wait_answer
         bcs _no_mode
         cmp #ST_READY
-        bne _no_mode
+        bne _refused
         lda #1                  ; the progress area from here on
         sta showing
         jsr show_progress
         jmp send_loop
+_refused
+        ; update mode is on, but the board won't write (no slots, or on trial): its reason,
+        ; then the reboot frame brings the sound back
+        jsr print_status
+        jsr send_reboot
+        jmp close_exit
 _no_mode
         lda #CMD_MUTE           ; the sound back on (the board stays as it was)
         ldx #0
@@ -254,6 +274,7 @@ _no_mode
 send_loop
         lda #0
         sta tries
+        sta crc_fails
 _send
         lda #<t_st_send
         ldy #>t_st_send
@@ -271,12 +292,27 @@ _send
         cmp #ST_DONE
         beq done
         cmp #ST_CRC
-        beq _retry
-        pha
+        beq _crc
+        pha                     ; any other status: the update stops; it and its name
         jsr below
+        lda #<t_answer
+        ldy #>t_answer
+        jsr print
         pla
-        jsr print_status        ; any other status: the update stops
+        pha
+        jsr print_hex
+        pla
+        jsr print_status
         jmp failed
+_crc
+        ; a CRC error twice: the frame in memory may be wrong (a bad read): its part again
+        ; from the disk, and the frame from that
+        inc crc_fails
+        lda crc_fails
+        cmp #2
+        bne _retry
+        jsr reload_frame
+        bcs _read_error
 _retry
         inc retries
         inc tries
@@ -290,11 +326,10 @@ _retry
         jmp failed
 _next
         jsr show_progress
-        lda #<t_st_read
-        ldy #>t_st_read
-        jsr set_status
         jsr read_frame
-        bcc send_loop
+        bcs _read_error
+        jmp send_loop
+_read_error
         jsr below
         lda #<t_read_error
         ldy #>t_read_error
@@ -318,11 +353,16 @@ done
         ldy #>t_rebooting
         jsr print
         jsr wait_board
+.if !NO_CONFIRM
+        bcs +                   ; not back: no confirm (it goes back to the old one by itself)
+        jsr confirm
++
+.endif
         jmp exit_key
 
-; The update stopped: the board reboots with the firmware it has.
+; The update stopped: the board reboots with the firmware it has. (The cursor is under the
+; progress area already, after the reason.)
 failed
-        jsr below
         jsr close_file
         jsr send_reboot
         lda #<t_failed
@@ -552,40 +592,159 @@ _done
 
 ; ---------------------------------------------------------------- the update file
 
-; Closes the update file. Clobbers A, X, Y.
+; Nothing to close (LOAD closes the file itself); the KERNAL's channels back to the screen.
+; Clobbers A, X.
 close_file
-        jsr CLRCHN
-        lda #FILE_LFN
-        jmp CLOSE
+        jmp CLRCHN
 
-; Reads the next frame from the file: its kind, number and length into frame_head, its data
-; and CRC (length + 2 bytes) into frame_buf.
-; Out: carry clear, or carry set: a read error, the file's end, or a length over FRAME_MAX.
-; Clobbers A, X, Y.
-read_frame
-        ldx #FILE_LFN
-        jsr CHKIN
+; Loads the next part (part_no + 1) to PART_BUF and checks its head: the sign, its number,
+; the parts' count and the image's CRC (part 1's are kept, the others must match them).
+; Out: carry clear (src: its first frame, part_end: its end), or carry set: not loaded, too
+; big, or another update's part. Clobbers A, X, Y.
+load_part
+        inc part_no
+        lda part_no             ; the name's last character: the number (1-9)
+        cmp #10
+        bcc +
+        jmp _fail
++       ora #$30
+        sta file_name_end - 1
+        lda showing             ; once the progress area is up: the status line
+        beq +
+        lda #<t_st_read
+        ldy #>t_st_read
+        jsr set_status
++       lda #LOAD_TRIES
+        sta load_tries
+_try
+        lda #FILE_LFN
+        ldx DEVICE
+        ldy #FILE_SA
+        jsr SETLFS
+        lda #file_name_end - file_name
+        ldx #<file_name
+        ldy #>file_name
+        jsr SETNAM
+        ; a LOAD that fails (carry set) is tried again: a fast loader's transfer can break
+        ; off (DolphinDOS on the U64 did, with the U64's memory read over the network
+        ; halting the C64 now and then: status $42, a timeout)
+        lda #0                  ; load (not verify), to X/Y
+        ldx #<PART_BUF
+        ldy #>PART_BUF
+        jsr LOAD
+        bcc _loaded
+        dec load_tries
+        bne _try
+        jmp _fail
+_loaded
+        stx load_end            ; X/Y: the end + 1
+        sty load_end+1
+        ; the end: after the head, the frames' length from it (not past PART_TOP)
+        lda PART_BUF+8
+        clc
+        adc #<(PART_BUF + PART_HEAD)
+        sta part_end
+        lda PART_BUF+9
+        adc #>(PART_BUF + PART_HEAD)
+        sta part_end+1
         bcs _fail
+        cmp #>PART_TOP
+        bcc +
+        bne _fail
+        lda part_end
+        bne _fail               ; (PART_TOP is on a page)
++       ; and LOAD's end the same (a part cut short or too long: not this update's)
+        lda part_end
+        cmp load_end
+        bne _fail
+        lda part_end+1
+        cmp load_end+1
+        bne _fail
+        ; the head (below $A000: no banking)
+        lda PART_BUF
+        cmp #PART_SIGN0
+        bne _fail
+        lda PART_BUF+1
+        cmp #PART_SIGN1
+        bne _fail
+        lda PART_BUF+2
+        cmp part_no
+        bne _fail
+        lda part_no
+        cmp #1
+        bne _match
+        lda PART_BUF+3          ; part 1: the count and the CRC are kept
+        sta part_count
+        ldx #3
+-       lda PART_BUF+4,x
+        sta image_crc,x
+        dex
+        bpl -
+        bmi _ok
+_match
+        lda PART_BUF+3
+        cmp part_count
+        bne _fail
+        ldx #3
+-       lda PART_BUF+4,x
+        cmp image_crc,x
+        bne _fail
+        dex
+        bpl -
+_ok
+        lda #<(PART_BUF + PART_HEAD)
+        sta src
+        lda #>(PART_BUF + PART_HEAD)
+        sta src+1
+        clc
+        rts
+_fail
+        sec
+        rts
+
+; Reads the next frame from the parts (the next part loaded when this one is used up): its
+; kind, number and length into frame_head, its data and CRC (length + 2 bytes) into
+; frame_buf. A frame never crosses a part's end.
+; Out: carry clear, or carry set: no part (or the last one used up), a length over
+; FRAME_MAX, or a frame past its part's end. Clobbers A, X, Y.
+read_frame
+        ; this part used up (or none yet): the next one
+        lda src
+        cmp part_end
+        bne _have
+        lda src+1
+        cmp part_end+1
+        bne _have
+        lda part_no
+        beq +                   ; none loaded yet
+        cmp part_count
+        bcs _fail               ; the last one: no more frames
++       jsr load_part
+        bcs _fail
+_have
+        lda src                 ; where this frame starts (reload_frame)
+        sta frame_src
+        lda src+1
+        sta frame_src+1
+        ; the five header bytes
+        lda #<frame_head
+        sta ptr
+        lda #>frame_head
+        sta ptr+1
+        lda #5
+        sta count
         lda #0
-        sta head_pos
--       jsr CHRIN               ; the five header bytes
-        ldx head_pos
-        sta frame_head,x
-        inc head_pos
-        lda head_pos
-        cmp #5
-        bne -
-        jsr READST              ; the file's end already (or an error): no frame
-        bne _fail_clr
+        sta count+1
+        jsr copy_src
         ; the length: FRAME_MAX at most
         lda frame_head+4
         cmp #>FRAME_MAX
         bcc _length_ok
-        bne _fail_clr
+        bne _fail
         lda frame_head+3
-        bne _fail_clr
+        bne _fail
 _length_ok
-        ; the data and the CRC: length + 2 bytes
+        ; the data and the CRC (length + 2 bytes): inside the part?
         lda frame_head+3
         clc
         adc #2
@@ -593,35 +752,86 @@ _length_ok
         lda frame_head+4
         adc #0
         sta count+1
+        lda src
+        clc
+        adc count
+        tax
+        lda src+1
+        adc count+1
+        cmp part_end+1          ; src + count <= part_end
+        bcc _inside
+        bne _fail
+        cpx part_end
+        beq _inside
+        bcs _fail
+_inside
         lda #<frame_buf
         sta ptr
         lda #>frame_buf
         sta ptr+1
-_byte
-        jsr CHRIN
-        ldy #0                  ; (CHRIN may change Y)
+        jsr copy_src
+        clc
+        rts
+_fail
+        sec
+        rts
+
+; Loads the part of the frame in frame_buf again and reads that frame from it once more
+; (a frame the board found a CRC error in twice: the copy in memory may be wrong).
+; Out: carry clear, or carry set: the part not loaded again. Clobbers A, X, Y.
+reload_frame
+        dec part_no             ; load_part loads part_no + 1
+        jsr load_part
+        bcs _fail
+        lda frame_src
+        sta src
+        lda frame_src+1
+        sta src+1
+        jsr read_frame
+        php
+        lda #<t_st_send         ; (load_part showed the loading)
+        ldy #>t_st_send
+        jsr set_status
+        plp
+        rts
+_fail
+        rts
+
+; Copies count bytes (16 bits, 1 or more) from src to (ptr), with the BASIC ROM banked out
+; (the parts reach under it); src moves on, ptr and count end used up. Interrupts stay on:
+; the KERNAL's interrupt doesn't need BASIC. Clobbers A, Y.
+copy_src
+        lda src                 ; the source: the LDA's operand (self-modified)
+        sta _read+1
+        lda src+1
+        sta _read+2
+        lda CPU_PORT
+        pha
+        and #$fe
+        sta CPU_PORT
+        ldy #0
+_read
+        lda $ffff               ; (the operand: the source byte)
         sta (ptr),y
-        inc ptr
+        inc _read+1
+        bne +
+        inc _read+2
++       inc ptr
         bne +
         inc ptr+1
-        jsr read_dot            ; 256 bytes more
 +       lda count               ; count down (16 bits)
         bne +
         dec count+1
 +       dec count
         lda count
         ora count+1
-        bne _byte
-        jsr READST              ; an error on the way (the file's end is fine: bit 6)
-        and #$bf
-        bne _fail_clr
-        jsr CLRCHN
-        clc
-        rts
-_fail_clr
-        jsr CLRCHN
-_fail
-        sec
+        bne _read
+        pla
+        sta CPU_PORT
+        lda _read+1
+        sta src
+        lda _read+2
+        sta src+1
         rts
 
 ; Shows the header frame's version, the image's size and the frames. Clobbers A, X, Y.
@@ -753,9 +963,25 @@ _end    lda #ST_DONE
 _ok     lda frame_head
         cmp #KIND_END
         beq _end
+.if FAKE_CRC
+        cmp #KIND_DATA
+        bne _good
+        lda want
+        cmp #<(FAKE_CRC - 1)
+        bne _good
+        lda fake_left
+        beq _good
+        dec fake_left
+        lda #ST_CRC
+        bne _out
+_good
+.endif
         lda #ST_OK
 _out    clc
         rts
+.if FAKE_CRC
+fake_left .byte 2
+.endif
 .else
         lda #<QUICK_WAIT
         sta limit
@@ -872,13 +1098,14 @@ _found
 id_string
         .byte $50, $49, $43, $4f, $53, $49, $44     ; "PICOSID" in ASCII
 
-; After the reboot frame: up to ~10 s for the board to answer identify again (it builds its
-; profile first). Prints what it found. Clobbers A, X, Y.
+; After the reboot frame: up to ~20 s for the board to answer identify again (it builds its
+; profile first). Prints what it found. Out: carry clear: it's back. Clobbers A, X, Y.
 wait_board
 .if NO_BOARD
+        sec
         rts
 .else
-        lda #40                 ; 40 tries, 15 jiffies apart
+        lda #80                 ; 80 tries, 15 jiffies apart
         sta tries
 -       ldx #15
         jsr wait_jiffies
@@ -889,12 +1116,45 @@ wait_board
         bne -
         lda #<t_not_back
         ldy #>t_not_back
-        jmp print
+        jsr print
+        sec
+        rts
 _back
         lda #<t_back
         ldy #>t_back
-        jmp print
+        jsr print
+        clc
+        rts
 .endif
+
+; After an update: the board restarted into the new firmware on trial (the boot ROM's try
+; before you buy). The confirm command keeps it; without it the board goes back to the
+; firmware it had, 30 s after the restart. Prints the outcome. Clobbers A, X, Y.
+confirm
+        lda #CMD_CONFIRM
+        ldx #CONFIRM_MAGIC
+        jsr send_command
+        lda #CMD_CONFIRM        ; the answer: 'U', $0F, the status
+        sta want
+        jsr wait_answer
+        bcs _no_answer
+        cmp #ST_DONE
+        beq _kept
+        cmp #ST_NOT_TRIAL
+        beq _old
+        jmp print_status
+_kept
+        lda #<t_kept
+        ldy #>t_kept
+        jmp print
+_old
+        lda #<t_old
+        ldy #>t_old
+        jmp print
+_no_answer
+        lda #<t_no_confirm
+        ldy #>t_no_confirm
+        jmp print
 
 ; ---------------------------------------------------------------- screen
 
@@ -1028,12 +1288,16 @@ _put
         bne _column
         rts
 
-; The status line: the text at A (low) / Y (high), the rest of the line and the dots
-; cleared. Clobbers A, X, Y.
+; The status line: cleared, then the text at A (low) / Y (high). Clobbers A, X, Y.
 set_status
         pha
         tya
         pha
+        ldx #39
+        lda #$20                ; a space (screen code)
+-       sta SCREEN + STATUS_LINE,x
+        dex
+        bpl -
         ldx #PROGRESS_ROW + 2
         ldy #0
         clc
@@ -1041,32 +1305,8 @@ set_status
         pla
         tay
         pla
-        jsr print
-        lda #0
-        sta dot_col
-        ldx #DOTS_COL           ; (the texts are shorter than DOTS_COL)
--       lda #$20
-        sta SCREEN + STATUS_LINE,x
-        inx
-        cpx #40
-        bne -
-        rts
+        jmp print
 
-; One more dot on the status line (read_frame: 256 bytes more), once the update runs.
-; Clobbers A, X (Y kept).
-read_dot
-        lda showing
-        beq _done
-        ldx dot_col
-        cpx #DOTS_MAX
-        bcs _done
-        lda #SCR_DOT
-        sta SCREEN + STATUS_LINE + DOTS_COL,x
-        lda #DOT_COLOR
-        sta COLORRAM + STATUS_LINE + DOTS_COL,x
-        inc dot_col
-_done
-        rts
 
 ; The cursor under the progress area, for the messages that follow. Clobbers A, X, Y.
 below
@@ -1121,8 +1361,8 @@ wait_jiffies
 ; ---------------------------------------------------------------- texts
 
 file_name
-        .text "picosid.upd"     ; (-a: PETSCII, as the directory shows it)
-file_name_end
+        .text "picosid.upd1"    ; (-a: PETSCII, as the directory shows it; load_part puts
+file_name_end                   ; the part's number last)
 magic   .byte $50, $53, $46, $57    ; "PSFW" in ASCII
 
 t_title     .null CLEAR, LOWER, CYAN, "picoflash: picosid firmware update", RETURN, RETURN, GREY
@@ -1134,7 +1374,7 @@ t_which     .null "Which one to update? (the number)", RETURN
 t_model_open .null " ("
 t_6581      .null "6581 mode)", RETURN
 t_8580      .null "8580 mode)", RETURN
-t_no_file   .null RED, "Can't read the update file PICOSID.UPD", RETURN, "from this disk.", RETURN, GREY
+t_no_file   .null RED, "Can't load the update PICOSID.UPD1", RETURN, "from this disk.", RETURN, GREY
 t_version   .null RETURN, "Update file: version ", WHITE
 t_size      .null GREY, RETURN, "Firmware: "
 t_kb        .null " KB, "
@@ -1146,23 +1386,27 @@ t_frame     .null "Frame "
 t_of        .null " of "
 t_retries   .null ", sent again: "
 t_spaces    .null "   "
-t_st_read   .null "Reading the disk "
+t_st_read   .null "Loading the next part"
 t_st_send   .null "Sending          "
 t_st_board  .null "The board writes "
 t_st_done   .null "Done             "
 t_done      .null RETURN, GREEN, "Done: the image is in the board's", RETURN, "flash, checked.", RETURN, GREY
-t_rebooting .null "The board restarts...", RETURN
+t_rebooting .null "The board restarts into it...", RETURN
+t_answer    .null RETURN, "The board answered $"
 t_failed    .null RED, "The update stopped. The board restarts", RETURN, "with the firmware it had.", RETURN, GREY
 t_gave_up   .null RETURN, RED, "No good answer after 8 tries.", RETURN, GREY
-t_read_error .null RETURN, RED, "A disk read error.", RETURN, GREY
+t_read_error .null RETURN, RED, "Can't load the update's next part", RETURN, "(missing, or from another update).", RETURN, GREY
 t_back      .null "The board is back.", RETURN
-t_not_back  .null RED, "The board doesn't answer yet.", RETURN, GREY
+t_not_back  .null RED, "The board doesn't answer. It goes back", RETURN, "to the firmware it had by itself.", RETURN, GREY
+t_kept      .null GREEN, "The new firmware is confirmed: it stays.", RETURN, GREY
+t_old       .null RED, "The new firmware didn't start: the", RETURN, "board runs the one it had.", RETURN, GREY
+t_no_confirm .null RED, "No answer to the confirm: the board goes", RETURN, "back to the firmware it had.", RETURN, GREY
 t_key       .null RETURN, "Press a key.", RETURN
 
 ; the statuses' names, from ST_READY ($A0) on
 status_texts
         .word s_ready, s_busy, s_ok, s_crc, s_order, s_header, s_inflate, s_flash
-        .word s_verify, s_no_header, s_done, s_kind
+        .word s_verify, s_no_header, s_done, s_kind, s_no_slots, s_trial, s_not_trial
 status_count = (* - status_texts) / 2
         .word s_unknown
 s_ready     .null RETURN, RED, "Unexpected: ready.", RETURN, GREY
@@ -1177,6 +1421,9 @@ s_verify    .null RETURN, RED, "The image in the flash isn't right.", RETURN, GR
 s_no_header .null RETURN, RED, "Data before the header.", RETURN, GREY
 s_done      .null RETURN, RED, "Unexpected: done.", RETURN, GREY
 s_kind      .null RETURN, RED, "Unknown frame kind.", RETURN, GREY
+s_no_slots  .null RETURN, RED, "The board has no firmware slots yet:", RETURN, "install them over USB once", RETURN, "(docs/firmware-update.md).", RETURN, GREY
+s_trial     .null RETURN, RED, "The board's firmware is on trial (not", RETURN, "confirmed). It goes back to the old one", RETURN, "within 30 s; then try again.", RETURN, GREY
+s_not_trial .null RETURN, RED, "Nothing to confirm.", RETURN, GREY
 s_unknown   .null RETURN, RED, "Unknown answer.", RETURN, GREY
 
 ; ---------------------------------------------------------------- variables
@@ -1194,7 +1441,15 @@ board_x     .byte 0
 want        .byte 0             ; the frame number (low byte) an answer must carry
 tries       .byte 0             ; sends of this frame
 retries     .byte 0             ; frames sent again in all (shown)
-head_pos    .byte 0             ; read_frame's header byte
+part_no     .byte 0             ; the part loaded (1-), 0: none yet
+part_count  .byte 0             ; the parts (part 1's head)
+image_crc   .fill 4             ; the image's CRC-32 (part 1's head)
+src         .word 0             ; the next frame in the loaded part
+part_end    .word 0             ; its end + 1
+frame_src   .word 0             ; where the frame in frame_buf starts in the part
+crc_fails   .byte 0             ; this frame's CRC errors (2: its part loaded again)
+load_tries  .byte 0             ; LOADs left for this part
+load_end    .word 0             ; LOAD's end (+1): must be the head's
 limit       .word 0             ; wait_answer: the jiffies it waits
 waited      .word 0
 last_jiffy  .byte 0
@@ -1203,8 +1458,7 @@ kbytes      .byte 0             ; show_header's scratch
 ascii_left  .byte 0             ; print_ascii's count
 sent_any    .byte 0             ; the test build: READY given
 frame_head  .fill 5             ; the frame: kind, number (2), length (2)
-showing     .byte 0             ; the progress area is up (read_frame's dots)
-dot_col     .byte 0             ; the dots on the status line so far
+showing     .byte 0             ; the progress area is up
 frames_done .word 0             ; show_progress: the data frames taken
 scaled      .word 0             ; and its bar: done * 40
 step        .word 0             ; (c + 1) * total
@@ -1217,4 +1471,4 @@ patch_end
 ; the frame's data and CRC (up to 4098 bytes): after the program, on a page
         .align 256
 frame_buf
-        .cerror * + FRAME_MAX + 2 > $a000, "the frame buffer runs into BASIC"
+        .cerror PART_BUF + PART_MAX > PART_TOP, "a part of PART_MAX bytes doesn't fit"
