@@ -1,0 +1,64 @@
+# Builds a release's files from its tag on GitHub: the firmware (picosid.uf2, the Pico SDK
+# and ARM's toolchain, the versions the project is developed with) and picoconf.prg
+# (64tass), and attaches them to the release (replacing files of the same name).
+#
+# Runs when a v* tag is pushed, or by hand for an existing release's tag (Actions, "Build
+# release", Run workflow).
+name: Build release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The release's tag
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+  SDK_VERSION: 2.3.1
+  ARM_GCC: 15.2.rel1
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Tools
+        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build 64tass
+
+      - name: ARM toolchain
+        run: |
+          curl -fsSL -o arm.tar.xz "https://developer.arm.com/-/media/Files/downloads/gnu/${ARM_GCC}/binrel/arm-gnu-toolchain-${ARM_GCC}-x86_64-arm-none-eabi.tar.xz"
+          mkdir -p "$HOME/arm" && tar -xf arm.tar.xz -C "$HOME/arm" --strip-components=1
+          echo "$HOME/arm/bin" >> "$GITHUB_PATH"
+
+      - name: Pico SDK
+        run: |
+          git clone --depth 1 --branch "$SDK_VERSION" https://github.com/raspberrypi/pico-sdk "$HOME/pico-sdk"
+          git -C "$HOME/pico-sdk" submodule update --init --depth 1 lib/tinyusb
+          echo "PICO_SDK_PATH=$HOME/pico-sdk" >> "$GITHUB_ENV"
+
+      - name: Firmware
+        run: |
+          arm-none-eabi-gcc --version | head -1
+          cmake -S firmware/picosid -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build
+
+      - name: picoconf
+        run: 64tass -C -a -o build/picoconf.prg firmware/tools/picoconf.asm
+
+      - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp build/picosid.uf2 build/picoconf.prg .
+          sha256sum picosid.uf2 picoconf.prg
+          gh release upload "$TAG" picosid.uf2 picoconf.prg --clobber
