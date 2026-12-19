@@ -27,15 +27,16 @@ its pinout and timing was all that was needed.
 
 ## Status
 
-Plays on a real C64 (tested in an Ultimate 64 Elite-II's socket). Not supported: the
-paddles (POT lines). Open work: the 1541 Ultimate menu support (a spec exists), and checks against more real
+Plays on a real C64 (tested in an Ultimate 64 Elite-II's socket and a C128). The paddles
+(POT lines) work. The firmware updates from the C64 (from 0.3). Open work: the 1541 Ultimate menu support (a spec exists), and checks against more real
 chip recordings. See [docs/next-steps.md](docs/next-steps.md).
 
 ## Using it
 
 1. **Flash:** hold the PD-SID's BOOT button while connecting USB (or reboot it into BOOTSEL)
    and copy `picosid.uf2` to the drive that appears. Keep a copy of the original firmware
-   if you want to go back.
+   if you want to go back. Later updates can come from the C64 (`picoflash.d64`) once the
+   board's firmware slots are installed: [docs/updating.md](docs/updating.md).
 2. **Choose a profile:** load and run `picoconf.prg` on the C64. CRSR up/down, RETURN uses
    the profile (the sound stops for ~1 s while the board builds it), S saves it as the
    power-on default. The manual: [docs/picoconf.md](docs/picoconf.md).
@@ -68,12 +69,15 @@ sources the firmware needs (the profile tables, the self-test dump and its hashe
 - `firmware/host`: PC tools: the reference renders, the checks against residfp, and the
   generators for the firmware's tables and self-test data (`pfexport`, `pfbuild`,
   `pipecheck`; see the comment at the top of `firmware/picosid/CMakeLists.txt`).
-- `firmware/tools`: `picoconf.asm` (64tass), `profileclass.py`, test programs.
+- `firmware/tools`: `picoconf.asm` and `picoflash.asm` (64tass), `mkupdate.py` (the update
+  files), `ptuf2.py` (the slot layout's UF2s), `d64.py`, `profileclass.py`, test programs.
 - `residfp/`: the copy of residfp-grue the firmware and the tools build from.
 
 ## Documentation
 
+- [docs/updating.md](docs/updating.md): updating the firmware, from a PC or from the C64.
 - [docs/picoconf.md](docs/picoconf.md): the config tool's manual.
+- [docs/firmware-update.md](docs/firmware-update.md): how the update works (slots, protocol, tests).
 - [docs/config-protocol.md](docs/config-protocol.md): the configuration protocol (the C64 side).
 - [docs/pd-sid-hardware.md](docs/pd-sid-hardware.md): the board: pins, bus timing, audio.
 - [docs/notes.md](docs/notes.md), [docs/next-steps.md](docs/next-steps.md): the work log.
