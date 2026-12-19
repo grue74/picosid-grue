@@ -145,6 +145,11 @@ static void waveBitfade(pv_voice *v, int is6581)
 static void setPulldown(pv_sid *s, pv_voice *v)
 {
     const int16_t *t = s->pulldownTables;
+    if (t == NULL)
+    {
+        v->pulldown = NULL;     /* no tables (a profile build has them): plain waveforms */
+        return;
+    }
     switch (v->waveform & 0x7)
     {
     case 3: v->pulldown = t + 0 * 4096; break;
@@ -511,13 +516,10 @@ void pv_reset(pv_sid *s)
 
 void pv_set_pulldowns(pv_sid *s, const int16_t *pulldownTables)
 {
-    for (int i = 0; i < 3; i++)
-    {
-        pv_voice *v = &s->v[i];
-        if (v->pulldown != NULL)
-            v->pulldown = pulldownTables + (v->pulldown - s->pulldownTables);
-    }
+    /* each voice's table from its waveform again (NULL tables: none, until new ones come) */
     s->pulldownTables = pulldownTables;
+    for (int i = 0; i < 3; i++)
+        setPulldown(s, &s->v[i]);
 }
 
 void pv_set_model(pv_sid *s, int is6581, const int16_t *pulldownTables)
@@ -697,6 +699,47 @@ PV_INLINE void waveFast3(pv_voice *v, const uint32_t prevAcc[3], uint32_t accOut
         else
             v->osc3 = out;
         /* the plain sawtooth's MSB pulldown changes nothing: its output bit 11 is bit 23 */
+        v->msbRising = (uint8_t)(((~old & acc) >> 23) & 1);
+        return;
+    }
+
+    if (v->waveform != 0 && !test && !v->msbPulldown)
+    {
+        /* a combined waveform (a pulldown, no test bit, no MSB pulldown): as above, the
+         * output through the pulldown. Only the batch's last OSC3 is kept, so the 8580's
+         * late tri/saw goes through the pulldown once, not every cycle (Fortress of Narzod
+         * holds voice 3 on pulse+triangle for 20 s: core 0 ran out of time there). */
+        const uint32_t freq = v->freq;
+        const int16_t *wave = v->wave;
+        const int16_t *pulldown = v->pulldown;
+        const uint32_t ring = v->ringMsbMask;
+        const uint32_t maskHi = v->noNoiseOrNoise;
+        const uint32_t maskLo = v->noPulse & v->noNoiseOrNoise;
+        uint32_t old = acc, out = 0;
+        uint32_t tab = 0, prevTab = v->triSawPipeline, mask = 0;
+        for (int k = 0; k < 3; k++)
+        {
+            old = acc;
+            acc = (acc + freq) & 0xffffff;
+            const uint32_t ix = (acc ^ (~prevAcc[k] & ring)) >> 12;
+            prevTab = tab;
+            tab = (uint32_t)wave[ix];
+            mask = pulse ? maskHi : maskLo;
+            out = (uint32_t)pulldown[tab & mask];
+            pulse = ((acc >> 12) >= pw) ? 0xfff : 0x000;
+            w[k][col] = (uint16_t)out;
+            accOut[k] = acc;
+        }
+        v->acc = acc;
+        v->pulseOutput = pulse;
+        v->waveOut = out;
+        if (pipe8580)
+        {
+            v->osc3 = (uint32_t)pulldown[prevTab & mask];
+            v->triSawPipeline = tab;
+        }
+        else
+            v->osc3 = out;
         v->msbRising = (uint8_t)(((~old & acc) >> 23) & 1);
         return;
     }

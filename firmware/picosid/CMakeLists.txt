@@ -44,11 +44,25 @@ target_link_libraries(pfbuild PUBLIC sidcore)
 target_compile_options(pfbuild PRIVATE -O2
     $<$<COMPILE_LANGUAGE:CXX>:-include ${CORE}/mutex_shim.h>)
 
-add_executable(picosid picosid.cpp ${GEN}/pfparams.c ${GEN}/benchdump.cpp
+# The players' build (the update image, docs/firmware-update.md): no PC reference profile
+# and no self-test data, ~170 KB instead of 450.
+option(PICOSID_LEAN "The players' build: no self-test, no PC reference profile" OFF)
+if (PICOSID_LEAN)
+    set(PICOSID_GEN_SOURCES)
+else()
+    set(PICOSID_GEN_SOURCES ${GEN}/pfparams.c ${GEN}/benchdump.cpp)
+endif()
+# The firmware update's worker and its inflater (core/fwupdate.h): core 1 runs them only in
+# update mode, between flash operations, so they stay in flash (ld/section_copy_to_ram_rodata.incl)
+add_library(fwupdate STATIC ${CORE}/fwupdate.c ${CORE}/tinfl.c)
+target_include_directories(fwupdate PUBLIC ${CORE})
+target_compile_options(fwupdate PRIVATE -O2)
+
+add_executable(picosid picosid.cpp ${PICOSID_GEN_SOURCES} ${CORE}/fwrecv.c
     ${CORE}/pvoice.c ${CORE}/pfilter6581_fpu.c ${CORE}/pfilter8580.c ${CORE}/sidconfig.c
     ${CORE}/settingslog.c)
 target_include_directories(picosid PRIVATE ${CMAKE_CURRENT_LIST_DIR})
-target_link_libraries(picosid pfbuild sidcore pico_stdlib pico_multicore hardware_pio hardware_pwm hardware_dma
+target_link_libraries(picosid fwupdate pfbuild sidcore pico_stdlib pico_multicore hardware_pio hardware_pwm hardware_dma
     hardware_clocks hardware_vreg hardware_watchdog hardware_flash hardware_adc)
 target_compile_options(picosid PRIVATE -O2 -fno-math-errno)
 # no default core 1 stack in scratch X (the filter's code is there; ours is in main RAM)
@@ -65,7 +79,8 @@ target_compile_definitions(picosid PRIVATE PICO_STDIO_USB_ENABLE_IRQ_BACKGROUND_
 # The profile in use built on the board (core/pfprofile.h). OFF: the PC's reference
 # profile only (gen/pfparams.c), no switching: the fallback if the board's build misbehaves.
 option(PICOSID_BUILD_PROFILES "Build the chip profile in use on the board" ON)
-target_compile_definitions(picosid PRIVATE PICOSID_BUILD_PROFILES=$<BOOL:${PICOSID_BUILD_PROFILES}>)
+target_compile_definitions(picosid PRIVATE PICOSID_BUILD_PROFILES=$<BOOL:${PICOSID_BUILD_PROFILES}>
+    PICOSID_LEAN=$<BOOL:${PICOSID_LEAN}>)
 option(PICOSID_BOOTSEL_FALLBACK "Reboot into BOOTSEL if USB isn't mounted in 20 s" ON)
 if (PICOSID_BOOTSEL_FALLBACK)
     target_compile_definitions(picosid PRIVATE PICOSID_BOOTSEL_FALLBACK=1)
@@ -83,3 +98,7 @@ target_compile_definitions(picosid PRIVATE PICO_STDIO_USB_ENABLE_IRQ_BACKGROUND_
 pico_enable_stdio_uart(picosid 0)
 pico_set_program_name(picosid "picosid-grue")
 pico_add_extra_outputs(picosid)
+
+if (CMAKE_CXX_FLAGS_RELEASE MATCHES "PICOSID_HEAP_TRACE")
+    target_compile_definitions(picosid PRIVATE PICO_PANIC_FUNCTION=tracePanic)
+endif()

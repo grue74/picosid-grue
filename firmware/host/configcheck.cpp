@@ -64,6 +64,11 @@ void protocol()
     check(send(c, SC_CMD_DEFAULTS, SC_DEFAULTS_MAGIC) == SC_EV_DEFAULTS && c.s.profile == 0 &&
           c.s.cal[1][1] == 0xffff && c.potRaw == 0, "defaults");
     check(send(c, 0x42, 1) == SC_EV_NONE, "unknown command");
+    check(send(c, SC_CMD_MUTE, 1) == SC_EV_MUTE, "mute");
+    check(send(c, SC_CMD_MUTE, 0) == SC_EV_UNMUTE, "unmute");
+    check(send(c, SC_CMD_MUTE, 2) == SC_EV_NONE, "mute out of range");
+    check(send(c, SC_CMD_UPDATE, SC_UPDATE_MAGIC) == SC_EV_UPDATE, "update mode");
+    check(send(c, SC_CMD_UPDATE, 0x54) == SC_EV_NONE, "update mode: a wrong value");
     // command $08: show a setting
     send(c, SC_CMD_PROFILE, 7);
     send(c, 0x14, 0x34);
@@ -227,8 +232,8 @@ void flashlog()
         check(sl_load(&api, &t) == 1 && t.profile == i && t.cal[1][0] == 1000 + i, "load the last save");
     }
     check(f.erases == 40 / SL_PAGES, "erases when full");
-    // power loss in the middle of a save (the record is 19 bytes): the previous settings stay
-    for (long cut : { 0L, 1L, 5L, 17L, 18L })
+    // power loss in the middle of a save (the record is 23 bytes): the previous settings stay
+    for (long cut : { 0L, 1L, 5L, 17L, 19L, 20L, 21L, 22L })
     {
         s.profile = 99;
         f.cutAt = cut;
@@ -248,7 +253,94 @@ void flashlog()
     check(sl_maintain(&gapi, &s) == 1 && g.erases == 1, "maintain erases a full sector");
     check(sl_load(&gapi, &t) == 1 && t.profile == 7, "maintain keeps the settings");
     check(sl_maintain(&gapi, &s) == 0, "maintain leaves a sector with room");
+    // the models' settings round trip
+    s.model = 1;
+    s.modelProfile[0] = 13;
+    s.modelProfile[1] = 27;
+    sl_save(&api, &s);
+    s.potTrim = -7;
+    sl_save(&api, &s);
+    check(sl_load(&api, &t) == 1 && t.model == 1 && t.modelProfile[0] == 13 && t.modelProfile[1] == 27 &&
+          t.potTrim == -7, "model, defaults and the paddle trim saved");
+    // a version 1 record (before the models) still loads; the model comes from its profile
+    SimFlash h;
+    sl_flash hapi = h.api();
+    uint8_t r[19] = { 'P', 'S', 'e', 't', 1, 28, 255, 0, 0, 0, 0, 0xff, 0xff, 0, 0, 0xff, 0xff };
+    uint16_t crc = 0xffff;
+    for (int i = 0; i < 17; i++)
+    {
+        crc ^= static_cast<uint16_t>(r[i] << 8);
+        for (int k = 0; k < 8; k++)
+            crc = static_cast<uint16_t>(crc & 0x8000 ? (crc << 1) ^ 0x1021 : crc << 1);
+    }
+    r[17] = static_cast<uint8_t>(crc);
+    r[18] = static_cast<uint8_t>(crc >> 8);
+    std::memcpy(h.mem, r, sizeof r);
+    sidconfig c;
+    sc_init(&c, 36);
+    c.first8580 = 25;
+    c.defaultProfile = 13;
+    c.default8580 = 25;
+    c.s.potTrim = 5;
+    check(sl_load(&hapi, &c.s) == 1 && c.s.profile == 28 && c.s.model == SC_MODEL_UNSET && c.s.potTrim == 0,
+          "a version 1 record loads (no trim)");
+    sc_settle(&c);
+    check(c.s.model == 1 && c.s.modelProfile[1] == 28 && c.s.modelProfile[0] == 13 && c.s.profile == 28,
+          "a version 1 record: the model from its profile");
     std::printf("settings log: %s\n", failures == before ? "ok" : "FAILED");
+}
+
+// The models: each has its default profile; the profile command sets the model and its
+// default, the model command switches, the default commands take only their own chip's.
+void models()
+{
+    const int before = failures;
+    sidconfig c;
+    sc_init(&c, 36);
+    c.first8580 = 25;
+    c.defaultProfile = 13;
+    c.default8580 = 25;
+    sc_reset(&c);
+    check(c.s.model == 0 && c.s.profile == 13 && c.s.modelProfile[0] == 13 && c.s.modelProfile[1] == 25,
+          "reset: 6581, the defaults");
+    check(send(c, SC_CMD_PROFILE, 30) == SC_EV_PROFILE && c.s.model == 1 && c.s.modelProfile[1] == 30 &&
+          c.s.modelProfile[0] == 13 && c.s.profile == 30, "profile: an 8580 one sets the model");
+    check(send(c, SC_CMD_MODEL, 0) == SC_EV_PROFILE && c.s.profile == 13 && c.s.model == 0, "model 6581");
+    check(send(c, SC_CMD_MODEL, 1) == SC_EV_PROFILE && c.s.profile == 30, "model 8580: its default");
+    check(send(c, SC_CMD_MODEL, 2) == SC_EV_NONE && c.s.profile == 30, "model out of range");
+    check(send(c, SC_CMD_DEFAULT_6581, 5) == SC_EV_PROFILE && c.s.modelProfile[0] == 5 && c.s.profile == 30,
+          "6581 default while an 8580 plays");
+    check(send(c, SC_CMD_DEFAULT_6581, 26) == SC_EV_NONE && c.s.modelProfile[0] == 5, "6581 default: no 8580");
+    check(send(c, SC_CMD_DEFAULT_8580, 3) == SC_EV_NONE && c.s.modelProfile[1] == 30, "8580 default: no 6581");
+    check(send(c, SC_CMD_DEFAULT_8580, 35) == SC_EV_PROFILE && c.s.profile == 35, "8580 default: the active one");
+    check(send(c, SC_CMD_DEFAULT_8580, 36) == SC_EV_NONE, "8580 default out of range");
+    check(sc_show_value(&c, SC_SHOW_MODEL) == 1 && sc_show_value(&c, SC_SHOW_DEFAULT_6581) == 5 &&
+          sc_show_value(&c, SC_SHOW_DEFAULT_8580) == 35 && sc_show_value(&c, SC_SHOW_FIRST_8580) == 25,
+          "show the model and the defaults");
+    check(send(c, SC_CMD_DEFAULTS, SC_DEFAULTS_MAGIC) == SC_EV_DEFAULTS && c.s.model == 0 && c.s.profile == 13 &&
+          c.s.modelProfile[1] == 25, "defaults: the models too");
+    // settle: a bad record made whole
+    c.s.model = 1;
+    c.s.modelProfile[0] = 30;           // an 8580 profile as the 6581's
+    c.s.modelProfile[1] = 200;
+    sc_settle(&c);
+    check(c.s.modelProfile[0] == 13 && c.s.modelProfile[1] == 25 && c.s.profile == 25, "settle a bad record");
+    // the paddle range trim: -10..+10 as a signed byte
+    check(send(c, SC_CMD_POT_TRIM, 3) == SC_EV_POT && c.s.potTrim == 3, "trim +3");
+    check(send(c, SC_CMD_POT_TRIM, 0xf6) == SC_EV_POT && c.s.potTrim == -10, "trim -10");
+    check(send(c, SC_CMD_POT_TRIM, 11) == SC_EV_NONE && c.s.potTrim == -10, "trim +11 refused");
+    check(send(c, SC_CMD_POT_TRIM, 0xf5) == SC_EV_NONE && c.s.potTrim == -10, "trim -11 refused");
+    check(sc_show_value(&c, SC_SHOW_POT_TRIM) == 0xf6, "show the trim");
+    check(send(c, SC_CMD_DEFAULTS, SC_DEFAULTS_MAGIC) == SC_EV_DEFAULTS && c.s.potTrim == 0, "defaults: no trim");
+    c.s.potTrim = 40;
+    sc_settle(&c);
+    check(c.s.potTrim == 0, "settle a trim out of range");
+    // a firmware with no 8580 profiles: the model stays 6581
+    sidconfig d;
+    sc_init(&d, 8);
+    sc_reset(&d);
+    check(send(d, SC_CMD_MODEL, 1) == SC_EV_NONE && d.s.model == 0, "no 8580s: no 8580 model");
+    std::printf("models: %s\n", failures == before ? "ok" : "FAILED");
 }
 
 } // namespace
@@ -304,6 +396,7 @@ void pots()
 int main(int argc, char** argv)
 {
     protocol();
+    models();
     pots();
     dumps(argc - 1, argv + 1);
     fuzz();

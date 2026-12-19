@@ -53,6 +53,7 @@ struct VoicePipe
 {
     pv_sid pv;
     Sink* sink = nullptr;
+    volatile uint8_t* muteFlag = nullptr;   // set: the output is muted (cleared by SID writes)
     SidRegs* regs = nullptr;        ///< the read path's register file, if reads are served
     const float* oscDAC = nullptr;  ///< the profile's voice DACs
     const float* envDAC = nullptr;
@@ -103,6 +104,9 @@ struct VoicePipe
         }
         return refreshPos >= 4096;
     }
+    /// lets go of the pulldown tables (a profile build needs their memory): combined
+    /// waveforms play as plain ones until beginTables brings new ones
+    void dropPulldowns() { pv_set_pulldowns(&pv, nullptr); }
     void setTables(const float* osc, const float* env, const int16_t* pulldowns)
     {
         beginTables(osc, env, pulldowns, pv.is6581 != 0);    // the same model
@@ -203,6 +207,10 @@ struct VoicePipe
                 sink->write(reg, value);
             else if (reg >= 0x1d)
                 sink->config(reg, value);   // the configuration protocol (sidconfig.h)
+            // a muted output (command $09) comes back with any SID write: the C64 runs again,
+            // whether or not the one who muted it unmutes
+            if (reg < 0x1d && muteFlag && *muteFlag)
+                *muteFlag = 0;
         }
         else if (!(w & BUS_CS) && regs)
             regs->read((w >> BUS_ADDR_SHIFT) & 31);     // served already: its effects now

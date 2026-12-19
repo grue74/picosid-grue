@@ -33,6 +33,15 @@ endif()
 
 # The flat C voices (core/pvoice.c) against residfp's, every cycle: dumps and fuzzing.
 # the configuration protocol and the settings log
+add_executable(fwcheck fwcheck.cpp ${CMAKE_CURRENT_LIST_DIR}/../core/fwupdate.c
+    ${CMAKE_CURRENT_LIST_DIR}/../core/fwrecv.c ${CMAKE_CURRENT_LIST_DIR}/../core/tinfl.c
+    ${CMAKE_CURRENT_LIST_DIR}/../core/sidconfig.c)
+target_include_directories(fwcheck PRIVATE ${CMAKE_CURRENT_LIST_DIR}/../core)
+target_compile_options(fwcheck PRIVATE -O2 -Wall)
+if (MINGW)
+    target_link_options(fwcheck PRIVATE -static)
+endif()
+
 add_executable(configcheck configcheck.cpp ${CMAKE_CURRENT_LIST_DIR}/../core/sidconfig.c
     ${CMAKE_CURRENT_LIST_DIR}/../core/settingslog.c)
 target_include_directories(configcheck PRIVATE ${CMAKE_CURRENT_LIST_DIR}/../core)

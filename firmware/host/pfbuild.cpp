@@ -31,6 +31,8 @@ void* operator new(std::size_t n)
     if (!b) throw std::bad_alloc();
     *reinterpret_cast<std::size_t*>(b) = n;
     heapNow += n;
+    if (n >= 1024 && std::getenv("PFBUILD_ALLOCS"))
+        std::fprintf(stderr, "  alloc %zu (now %zu)\n", n, heapNow);
     if (heapNow > heapPeak) heapPeak = heapNow;
     return b + 16;
 }

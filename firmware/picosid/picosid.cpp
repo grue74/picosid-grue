@@ -24,6 +24,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <malloc.h>
+#include <cstdarg>
+extern "C" char __end__;  // the heap's start (the linker script)
+extern "C" char __flash_binary_end;     // our image's end in the flash (the update checks it)
 #include <cstring>
 
 #include "pico/stdlib.h"
@@ -50,6 +53,7 @@
 #include "sidregs.h"
 #include "sidconfig.h"
 #include "settingslog.h"
+#include "fwupdate.h"
 #include "hardware/flash.h"
 #include "hardware/adc.h"
 #include "hardware/regs/addressmap.h"
@@ -59,8 +63,16 @@
 #include "framering.h"
 #include "pfprofile.h"
 
+#if PICOSID_LEAN
+// The players' build (the update image): no PC reference profile and no self-test data
+// (gen/pfparams.c, gen/benchdump.cpp: 280 KB of the 450). The reference's name stays, for
+// the build's last-resort fallback; the rate divider is the reference's.
+const char pfParamsProfile[] = "6581R4AR 3488 grue";
+constexpr int PICOSID_RATE_DIV = 4;
+#else
 extern "C" const uint32_t pfParamsWords[];
 extern "C" const char pfParamsProfile[];
+#endif
 extern "C" const float pfOscDAC[4096];
 extern "C" const float pfEnvDAC[256];
 // libstdc++'s default terminate handler prints a demangled type name: ~30 KB of demangler
@@ -114,6 +126,20 @@ volatile uint32_t core0IdleCycles;      // CPU cycles core 0 found no bus word w
 volatile uint32_t busWords;             // packed bus words read
 volatile uint32_t core0Beat;            // core 0 is alive (the watchdog checks it)
 
+// The firmware update (core/fwupdate.h, docs/firmware-update.md). Command $0E puts core 0
+// into update mode (fwMode: $D41D-$D41F go to the frame collector) and asks core 1
+// (fwRequest), which stops the sound for good, puts the update's buffers where the profile's
+// tables were, and works on each frame. Its answers go back through fwAnswer*: core 0 alone
+// shows them (showId). Every way out is a reboot.
+bool fwMode;                            // core 0's
+fw_rx fwRx;                             // FW_RX_OFF until core 1 has the buffer ready
+volatile bool fwRequest;
+volatile bool fwResetSeen;              // the C64 reset during the update
+volatile uint32_t fwAnswerSeq;          // core 1: a new answer
+volatile uint8_t fwAnswerNumber, fwAnswerStatus;
+uint32_t fwShownSeq;                    // core 0: the answer shown
+
+
 // the self-test
 volatile bool testRequest;
 volatile bool test8580;                 // 'T': the self-test with 8580 voices (speed only)
@@ -125,6 +151,10 @@ constexpr uint32_t ACCESS_LOG_SIZE = 2048;   // 16 KB: with the output log (33 K
 uint32_t core1Stack[2048];              // in main RAM: scratch X (its default) holds the filter's code
 uint32_t lastFault[6];                  // the watchdog scratch at boot (a fault's record)
 volatile uint32_t voiceMute;            // keys '1'-'3': bit per voice
+// command $09 (the U64 sends it while its menu has the C64 stopped: a socket's dry output
+// bypasses its mixer, so a held note would go on). Set by core 0, also cleared by core 0 on
+// any SID write to $D400-$D41C (sidpipe.h) or a C64 reset; core 1 fades the output.
+volatile uint8_t audioMuted;
 uint32_t* volatile accessLog;
 volatile uint32_t accessLogCount;
 volatile bool accessLogStop;            // a second 'w': print what is there
@@ -243,8 +273,10 @@ struct PotProbe
     uint32_t riseCycles;        // CPU cycles from the release to a high input (0: never)
 };
 
-// The pull on the POT pins while probing: 0 none, 1 up, 2 down ('u' cycles it; 'P' tries all)
-int potPull = 2;
+// The pull on the POT pins: 0 none, 1 up, 2 down ('u' cycles it; 'P' tries all). None: in a
+// C128 a pull-down held a 470k paddle's line under the input threshold for its last quarter
+// turn (255 too early); with none the paddle charges as on a SID.
+int potPull = 0;
 const char* const potPullName[3] = { "no pull", "pull-up", "pull-down" };
 
 void potApplyPull(uint pin)
@@ -454,6 +486,18 @@ uint audioDma;
 // reader and three DMA channels without the CPU; PIO2's write watcher keeps the bus value
 // (core/readpio.h).
 picosid::SidRegs sidRegs;
+
+// core 0: core 1's latest answer onto $D41D-$D41F
+inline void fwPoll()
+{
+    const uint32_t seq = fwAnswerSeq;
+    if (seq == fwShownSeq)
+        return;
+    __dmb();
+    fwShownSeq = seq;
+    sidRegs.showId(FW_ANSWER, fwAnswerNumber, fwAnswerStatus);
+}
+
 // (the entries volatile: the DMA reads them, and the fake OSC3 sets one for a while only)
 alignas(128) const volatile uint8_t* volatile readTable[32];    // where each register's byte is
 PIO readPio = pio1, writePio = pio2;
@@ -502,6 +546,36 @@ void fakeRun()
     readTable[0x1b] = &sidRegs.file[0x1b];
 }
 
+// The Ultimate 64's PD-SID detect (1541ultimate, software/u64/sid_device_pdsid.cc): it writes
+// 'P' to $D41D and 'D' to $D41E, then reads $D41E ('S' = a PD-SID) and $D41F (bit 0: the
+// chip, 0 = 6581, 1 = 8580), a few microseconds later. Answered in the write interrupt (core
+// 0 learns of writes too late), until the next write. $D41D still reads the bus value, so it
+// never reads 'S'. Writes to $D41F that set the chip are ignored.
+const uint8_t pdAnswer = 'S';
+volatile uint8_t pdModel;
+uint8_t pdState;                        // 0, 1: got 'P' on $1D, 2: answering
+
+inline void pdWrite(int reg, uint8_t v)
+{
+    if (pdState == 2)
+    {
+        readTable[0x1e] = &sidRegs.busByte;
+        readTable[0x1f] = &sidRegs.busByte;
+        pdState = 0;
+    }
+    if (reg == 0x1d)
+        pdState = v == 'P' ? 1 : 0;
+    else if (reg == 0x1e && pdState == 1 && v == 'D')
+    {
+        pdModel = fakeIs6581 ? 0 : 1;
+        readTable[0x1e] = &pdAnswer;
+        readTable[0x1f] = &pdModel;
+        pdState = 2;
+    }
+    else if (reg == 0x1e || reg == 0x1f)
+        pdState = 0;
+}
+
 void fakeIrq()
 {
     fakeIrqs = fakeIrqs + 1;
@@ -510,6 +584,7 @@ void fakeIrq()
         const uint32_t w = writePio->rxf[regSm];
         fakeWords = fakeWords + 1;
         fakeLast = w;
+        pdWrite(static_cast<int>((w >> 8) & 31), static_cast<uint8_t>(w));
         if (fake3_write(&fake, static_cast<int>((w >> 8) & 31), static_cast<uint8_t>(w),
                         fakeIs6581, fakeWaves, fakePulldowns))
             fakeRun();
@@ -707,9 +782,30 @@ Mailbox mailbox;
 
 void RingSink::config(int reg, uint8_t value)
 {
+    if (fwMode)
+    {
+        // a frame complete: busy until core 1's answer
+        if (fw_rx_write(&fwRx, reg, value))
+            sidRegs.showId(FW_ANSWER, fwRx.buf[0], FW_ST_BUSY);
+        return;
+    }
     const int ev = sc_write(&cfg, reg, value);
     if (ev == SC_EV_NONE)
         return;
+    if (ev == SC_EV_UPDATE)
+    {
+        fwMode = true;
+        audioMuted = true;
+        sidRegs.showId(FW_ANSWER, 0, FW_ST_BUSY);  // until core 1 is ready
+        __dmb();
+        fwRequest = true;
+        return;
+    }
+    if (ev == SC_EV_MUTE || ev == SC_EV_UNMUTE)
+    {
+        audioMuted = ev == SC_EV_MUTE;
+        return;
+    }
     if (ev == SC_EV_PICOSID)
     {
         // the active profile's chip (the new one's during a switch)
@@ -759,10 +855,11 @@ const sl_flash settingsFlash = {
 
 void printSettings(const sc_settings& s, int potRaw)
 {
-    printf("# settings: profile %u, sample loudness %u%s, POT modes X %u Y %u%s, calibration "
-           "X %u-%u Y %u-%u\n", s.profile, s.sampleLevel,
+    printf("# settings: profile %u (model %s; defaults 6581 %u, 8580 %u), sample loudness %u%s, "
+           "POT modes X %u Y %u%s (trim %d), calibration X %u-%u Y %u-%u\n", s.profile,
+           s.model ? "8580" : "6581", s.modelProfile[0], s.modelProfile[1], s.sampleLevel,
            s.sampleLevel == SC_SAMPLE_AS_CHIP ? " (as the chip)" : " dB", s.potMode[0],
-           s.potMode[1], potRaw ? " (raw readout)" : "", s.cal[0][0], s.cal[0][1], s.cal[1][0],
+           s.potMode[1], potRaw ? " (raw readout)" : "", s.potTrim, s.cal[0][0], s.cal[0][1], s.cal[1][0],
            s.cal[1][1]);
 }
 
@@ -770,8 +867,12 @@ RingSink sink;
 picosid::VoicePipe<RingSink> core0;     // integer sums: the filter applies the envelope
 
 // SID cycles per frame: the filter's rate divider, from the profile's parameters
+#if PICOSID_LEAN
+int rateDiv() { return PICOSID_RATE_DIV; }
+#else
 const pf6581_params* reference();
 int rateDiv() { return reference()->rateDiv; }
+#endif
 rc_matrix_t waves;
 // The active chip's combined-waveform pulldowns, one table refilled in place on a chip (or
 // strength) change: a switch never allocates them. A 6581 -> 8580 switch did, and the
@@ -790,9 +891,35 @@ rc_matrix_t testPulldownsHeap;
 //
 // As a SID does: drive POT X/Y (GPIO 28/29) low for ~256 Phi2 cycles, release, and count
 // Phi2 cycles until the pin reads high, the same pin driving and sensing, no pulls. One SM per pot on
-// PIO0 (it has room; the bus sampler there only reads pins). A test for now: 'm' starts it
-// and prints the counts 4 times a second; $D419/$D41A get the count (at most 255).
-uint32_t POT_WINDOW = 255;                  // Phi2 cycles counted after the release ('M': 255/4095)
+// PIO0 (it has room; the bus sampler there only reads pins). It runs from power-on; 'm' stops
+// it, and starts it again printing the counts 4 times a second.
+//
+// The board's input threshold is higher than a SID's: a 470k paddle in a C128 took ~340
+// cycles at its end where a SID reaches 255, so the counts are scaled (POT_SCALE / 256 =
+// 0.82: 255 at ~311 counts, some spare before the paddle's end so it surely reaches $FF)
+// and the window is 340 cycles (the measurement period stays near the SID's 512).
+// $D419/$D41A get the scaled count, at most 255.
+//
+// Per axis, from its POT mode (protocol commands $04/$05): Atari 1M paddles charge about
+// twice as slowly as Commodore ones (~520k), so their scale is half (and the window, which
+// follows the scale, about twice as long). As a SID, Commodore and (for now) calibrated: the Commodore window and scale.
+// The range trim (-10..+10, command $0D) moves the scale ~2% a step: up, $FF comes earlier
+// in the turn; down, more spare before it.
+uint32_t potWindow[2] = { 340, 340 };       // Phi2 cycles counted after the release
+uint32_t potScale[2] = { 210, 210 };        // the count's scale to a SID's, /256
+bool potWide;                               // 'M': both windows 4095 (a test: the raw counts)
+
+void potSetModes(const uint8_t mode[2], int trim)
+{
+    for (int i = 0; i < 2; i++)
+    {
+        const bool atari = mode[i] == SC_POT_ATARI;
+        potScale[i] = static_cast<uint32_t>((atari ? 105 : 210) * (50 + trim) / 50);
+        // the window: the count that scales to 255, and some more (a trim down needs a
+        // longer one, or 255 is never reached): 340 for Commodore, 651 for Atari at trim 0
+        potWindow[i] = potWide ? 4095 : 255u * 256u / potScale[i] + 30u;
+    }
+}
 constexpr uint POT_PROG_LENGTH = 15;
 uint potOffset = ~0u, potSm[2];
 bool potRunning;
@@ -850,7 +977,7 @@ void potPioStart()
         sm_config_set_clkdiv(&c, 1.f);
         pio_sm_init(pio, s, potOffset, &c);
         pio_sm_exec(pio, s, pio_encode_set(pio_pins, 0));   // drives low when out
-        pio_sm_put(pio, s, POT_WINDOW);
+        pio_sm_put(pio, s, potWindow[i]);
         pio_sm_exec(pio, s, pio_encode_pull(false, true));
         pio_sm_set_enabled(pio, s, true);
     }
@@ -877,8 +1004,41 @@ struct PotStats
 };
 PotStats potStats[2];
 
+/// The value a POT register shows, steadied. Each line is measured ~1600 times a second; a
+/// program reads it once a frame. A jump past the threshold shows at once (a paddle turned
+/// fast, or the C64 switching the lines to the other control port, which a game reads within
+/// a measurement or two: averaging across it would mix the ports); smaller changes are
+/// averaged over 16 measurements (~10 ms). The threshold grows with the value: near 255 the
+/// line charges slowly and its noise moves the crossing by up to ~5 counts (a C128, 470k).
+struct PotSteady
+{
+    uint8_t shown = 255;
+    uint16_t sum = 0;
+    uint8_t n = 0;
+    void update(uint32_t v)
+    {
+        const int d = static_cast<int>(v) - shown;
+        const int jump = 4 + (shown >> 5);
+        if (d >= jump || d <= -jump)
+        {
+            shown = static_cast<uint8_t>(v);
+            sum = 0;
+            n = 0;
+            return;
+        }
+        sum = static_cast<uint16_t>(sum + v);
+        if (++n == 16)
+        {
+            shown = static_cast<uint8_t>((sum + 8) >> 4);
+            sum = 0;
+            n = 0;
+        }
+    }
+};
+PotSteady potSteady[2];
+
 /// drains both FIFOs: the counts (Phi2 cycles from the release to the first high) into the
-/// stats and $D419/$D41A
+/// stats and, scaled and steadied, $D419/$D41A
 void potPioPoll()
 {
     for (int i = 0; i < 2; i++)
@@ -887,22 +1047,24 @@ void potPioPoll()
         while (!pio_sm_is_rx_fifo_empty(pio, potSm[i]))
         {
             const uint32_t left = pio_sm_get(pio, potSm[i]);
-            if (left == 0xffffffffu)
+            const bool never = left == 0xffffffffu;
+            if (never)
             {
                 st.never++;
-                st.last = POT_WINDOW + 1;
+                st.last = potWindow[i] + 1;
             }
             else
-                st.last = POT_WINDOW - left + 1;
+                st.last = potWindow[i] - left + 1;
             if (st.n == 0 || st.last < st.min)
                 st.min = st.last;
             if (st.n == 0 || st.last > st.max)
                 st.max = st.last;
             st.n++;
+            // never charged within the window (no paddle, or past its end): 255, as a SID
+            potSteady[i].update(never ? 255 : std::min<uint32_t>(st.last * potScale[i] >> 8, 255));
         }
     }
-    sidRegs.pots(static_cast<uint8_t>(std::min<uint32_t>(potStats[0].last, 255)),
-                 static_cast<uint8_t>(std::min<uint32_t>(potStats[1].last, 255)));
+    sidRegs.pots(potSteady[0].shown, potSteady[1].shown);
 }
 
 void potPioPrint()
@@ -939,8 +1101,12 @@ int referenceProfile = -1;              // pfParamsProfile's number
 uint32_t buildMs;
 int buildDiff = -1;                     // bytes differing from the reference (-1: not it)
 volatile bool tablesChanged;            // core 1 -> core 0: new voice DACs and pulldowns
+volatile bool pulldownsDropRequest;     // core 1 -> core 0: let go of the pulldowns (a build)
+volatile bool pulldownsDropped;         // core 0 -> core 1: done
 
+#if !PICOSID_LEAN
 const pf6581_params* reference() { return reinterpret_cast<const pf6581_params*>(pfParamsWords); }
+#endif
 
 /// the profile's pulldowns into the static table (only when they differ from what it holds)
 void fillPulldownsFor(int profile)
@@ -970,6 +1136,37 @@ void fillPulldownsFor(int profile)
 // During a build on core 1 (a switch while running): every 1024 table entries, the
 // watchdog (while core 0 is alive) and USB get their turn
 bool buildFeeds;
+#if PICOSID_HEAP_TRACE
+// test: USB kept alive for 5 s so the lines get out (a switch that ran out of heap hung)
+void tracePump()
+{
+    const uint32_t t0 = time_us_32();
+    while (time_us_32() - t0 < 5000000u)
+    {
+        tud_task();
+        textPump();
+        watchdog_update();
+    }
+}
+} // namespace
+// the SDK's panic (PICO_PANIC_FUNCTION; its malloc panics when the heap runs out): the
+// message and the heap, out over USB, then a halt
+extern "C" void tracePanic(const char* fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    printf("# PANIC: ");
+    vprintf(fmt, ap);
+    va_end(ap);
+    const struct mallinfo m = mallinfo();
+    printf("\n# heap: arena %lu, in use %lu, free %lu, sbrk room %lu\n", (unsigned long)m.arena,
+           (unsigned long)m.uordblks, (unsigned long)m.fordblks,
+           (unsigned long)(0x20080000u - reinterpret_cast<uintptr_t>(&__end__) - m.arena));
+    for (;;)
+        tracePump();
+}
+namespace {
+#endif
 
 void buildProgress()
 {
@@ -984,6 +1181,15 @@ void buildProgress()
 #endif
     tud_task();
     textPump();
+#if PICOSID_HEAP_TRACE
+    // test: the heap during a build (a switch that runs out of it)
+    {
+        const struct mallinfo m = mallinfo();
+        printf("# build heap: arena %lu, in use %lu, free %lu, sbrk room %lu\n",
+               (unsigned long)m.arena, (unsigned long)m.uordblks, (unsigned long)m.fordblks,
+               (unsigned long)(0x20080000u - reinterpret_cast<uintptr_t>(&__end__) - m.arena));
+    }
+#endif
 }
 
 /// builds the profile into built (the filter must not be running on it)
@@ -1000,6 +1206,18 @@ void buildProfile(int profile)
 #else
     const bool ok = false;      // this build: the PC's reference only
 #endif
+#if PICOSID_LEAN
+    if (!ok)
+    {
+        // can't happen with residfp's own profiles: the reference profile built, then
+        if (profile == referenceProfile || referenceProfile < 0)
+            panic("profile %d: no build", profile);
+        buildProfile(referenceProfile);
+        return;
+    }
+    buildMs = (time_us_32() - t0 + 500) / 1000;
+    buildDiff = -1;                     // no PC build to compare with
+#else
     if (!ok)
     {
         // can't happen with residfp's own profiles: the PC's build, then
@@ -1025,6 +1243,7 @@ void buildProfile(int profile)
         buildDiff = count(&built.p6, reference(), sizeof built.p6) +
                     count(builtOsc, pfOscDAC, sizeof builtOsc) + count(builtEnv, pfEnvDAC, sizeof builtEnv);
     }
+#endif
     fillPulldownsFor(profile);
     fakeIs6581 = is8580 ? 0 : 1;
     active8580 = is8580;
@@ -1077,6 +1296,9 @@ void printProfile()
 
 void selfTest()
 {
+#if PICOSID_LEAN
+    // no self-test in the players' build ('t' isn't offered)
+#else
     // the self-test waits for core 1 (every frame counts for the hash)
     sink.lossy = false;
     // core 1 counts the test's frames from here (not the bus's, still in the ring)
@@ -1104,6 +1326,7 @@ void selfTest()
     // the profile in use again (the bus restarts with fresh voices, as after a reset)
     core0.init(&sink, builtOsc, builtEnv, (*waves)[0], pulldowns, rateDiv(), !active8580);
     core0.regs = &sidRegs;
+#endif
 }
 
 void __not_in_flash_func(core0Loop)()
@@ -1119,6 +1342,12 @@ void __not_in_flash_func(core0Loop)()
     uint32_t logCycles = 0;
     for (;;)
     {
+        if (pulldownsDropRequest && !pulldownsDropped)
+        {
+            core0.dropPulldowns();      // a profile build takes their memory
+            __dmb();
+            pulldownsDropped = true;
+        }
         if (tablesChanged)
         {
             // a profile switch: the new voice tables, 256 entries per pass (~10 us: the
@@ -1148,6 +1377,7 @@ void __not_in_flash_func(core0Loop)()
                     waitStart = now();
                 }
                 core0Beat++;
+                fwPoll();
                 if (testRequest)
                 {
                     selfTest();
@@ -1171,6 +1401,7 @@ void __not_in_flash_func(core0Loop)()
         {
             busWords = words;
             core0Beat++;
+            fwPoll();
             if (testRequest)    // also when words keep coming (a floating Φ2 on the desk)
             {
                 selfTest();
@@ -1188,7 +1419,12 @@ void __not_in_flash_func(core0Loop)()
         if (res)
         {
             if (!inReset)
+            {
                 core0.reset();
+                audioMuted = 0;
+                if (fwMode)
+                    fwResetSeen = true;
+            }
             inReset = true;
             continue;
         }
@@ -1220,6 +1456,146 @@ void __not_in_flash_func(core0Loop)()
 // ---------------------------------------------------------------- core 1
 
 bool justFlashed;       // this is the first boot after a UF2 copy
+
+// The output's soft limiter, for one side of the average: x is the distance from the average
+// (>= 0), room the distance to the end of the PWM's range on that side. Up to the knee (3/4
+// of the room, less a small margin) x passes unchanged; past it the curve bends smoothly
+// (slope 1 at the knee) towards the limit, so the loudest peaks are rounded off, not cut flat.
+static inline int32_t softLimit(int32_t x, int32_t room)
+{
+    const int32_t limit = room - 256;
+    if (limit <= 0)
+        return x < room ? x : room;
+    const int32_t knee = limit - (limit >> 2);
+    if (x <= knee)
+        return x;
+    const int32_t over = x - knee, span = limit - knee;     // over / (1 + over / span)
+    return knee + static_cast<int32_t>(int64_t(over) * span / (over + span));
+}
+
+// ---- the firmware update, core 1's part (see fwMode) ----
+
+// Where the image goes: for now a staging area above our own image, below the settings
+// (no partition table yet: the board boots what it booted before, and the image is only
+// checked in place). docs/firmware-update.md has the A/B slots that come next.
+constexpr uint32_t FW_AREA_BASE = 0x0ff000;
+constexpr uint32_t FW_AREA_LIMIT = 0x1fc000;
+static_assert(FW_AREA_LIMIT <= SETTINGS_OFFSET, "the update area reaches the settings");
+static_assert(sizeof(fw_update) + FW_FRAME_MAX + 8 <= sizeof(BuiltBlock),
+              "the update's buffers don't fit in the profile's tables");
+
+// the flash operations (from RAM, interrupts off: as the settings log's)
+int fwErase(void*, uint32_t offset)
+{
+    const uint32_t irq = save_and_disable_interrupts();
+    flash_range_erase(offset, FLASH_SECTOR_SIZE);
+    restore_interrupts(irq);
+    return 0;
+}
+
+int fwProgram(void*, uint32_t offset, const uint8_t* data)
+{
+    const uint32_t irq = save_and_disable_interrupts();
+    flash_range_program(offset, data, FLASH_SECTOR_SIZE);
+    restore_interrupts(irq);
+    return 0;
+}
+
+void fwRead(void*, uint32_t offset, uint8_t* data, uint32_t n)
+{
+    std::memcpy(data, reinterpret_cast<const void*>(XIP_NOCACHE_NOALLOC_BASE + offset), n);
+}
+
+void fwAnswer(uint8_t number, uint8_t status)
+{
+    fwAnswerNumber = number;
+    fwAnswerStatus = status;
+    __dmb();
+    fwAnswerSeq = fwAnswerSeq + 1;
+}
+
+[[noreturn]] void fwReboot(const char* why)
+{
+    printf("# update: %s: rebooting\n", why);
+    const absolute_time_t until = make_timeout_time_ms(100);    // the line out over USB
+    while (absolute_time_diff_us(get_absolute_time(), until) > 0)
+    {
+        tud_task();
+        textPump();
+    }
+    watchdog_reboot(0, 0, 0);       // a plain reboot (not the hang's BOOTSEL)
+    for (;;)
+        tight_loop_contents();
+}
+
+// Update mode: never returns. level: the PWM level the output holds (silence).
+[[noreturn]] void runUpdate(uint16_t level)
+{
+    for (uint16_t& x : audioRing)
+        x = level;
+    // the profile's tables aren't used from here on (the filter stopped; core 0's voices
+    // don't read them): the update's buffers go there
+    fw_update* u = reinterpret_cast<fw_update*>(&built);
+    const fw_flash ops{ nullptr, fwErase, fwProgram, fwRead };
+    fw_update_init(u, &ops, FW_AREA_BASE, FW_AREA_LIMIT);
+    fwRx.buf = reinterpret_cast<uint8_t*>(&built) + ((sizeof(fw_update) + 7) & ~size_t(7));
+    const uint32_t imageEnd = uint32_t(reinterpret_cast<uintptr_t>(&__flash_binary_end) - XIP_BASE);
+    printf("# update mode: the sound is off; the image goes to flash %06lx-%06lx (ours ends at "
+           "%06lx)\n", (unsigned long)FW_AREA_BASE, (unsigned long)FW_AREA_LIMIT,
+           (unsigned long)imageEnd);
+    if (imageEnd > FW_AREA_BASE)
+    {
+        fwAnswer(0, FW_ST_FLASH);   // can't be: our own image would be overwritten
+        fwReboot("our image reaches the update area");
+    }
+    __dmb();
+    fwRx.state = FW_RX_IDLE;
+    fwAnswer(0, FW_ST_READY);
+    uint32_t lastBeat = core0Beat;
+    absolute_time_t beatSeen = get_absolute_time(), lastFrame = beatSeen;
+    for (;;)
+    {
+        // the watchdog: fed while core 0 lives (it collects the frames)
+        const absolute_time_t t = get_absolute_time();
+        if (core0Beat != lastBeat)
+        {
+            lastBeat = core0Beat;
+            beatSeen = t;
+        }
+        if (absolute_time_diff_us(beatSeen, t) < 1000000)
+            watchdog_update();
+        tud_task();
+        textPump();
+        if (fwResetSeen)
+            fwReboot("the C64 was reset");
+        if (absolute_time_diff_us(lastFrame, t) > 60000000)
+            fwReboot("no frame for 60 s");
+        if (fwRx.state != FW_RX_FULL)
+            continue;
+        __dmb();
+        const uint8_t kind = fwRx.kind, number = fwRx.buf[0];
+        const uint32_t length = fw_frame_length(&fwRx);
+        if (kind == FW_KIND_REBOOT && fw_frame_check(kind, fwRx.buf, length))
+        {
+            fwAnswer(number, FW_ST_OK);
+            fw_rx_release(&fwRx);
+            fwReboot("the C64 asked");
+        }
+        const uint32_t t0 = time_us_32();
+        const int st = fw_update_frame(u, kind, fwRx.buf, length);
+        fwAnswer(number, uint8_t(st));
+        fw_rx_release(&fwRx);
+        lastFrame = get_absolute_time();
+        printf("# update: frame %c %u (%lu bytes): %02x in %lu ms; %lu bytes out, %lu in the flash\n",
+               kind >= 32 && kind < 127 ? kind : '?', unsigned(number), (unsigned long)length,
+               unsigned(st), (unsigned long)((time_us_32() - t0) / 1000), (unsigned long)u->out,
+               (unsigned long)u->written);
+        if (st == FW_ST_DONE)
+            printf("# update: the image is in the flash at %06lx, %lu bytes, CRC-32 %08lx: checked\n",
+                   (unsigned long)FW_AREA_BASE, (unsigned long)u->header.rawLength,
+                   (unsigned long)u->header.rawCrc);
+    }
+}
 
 void core1Main()
 {
@@ -1258,6 +1634,12 @@ void core1Main()
     uint32_t audioWrite = AUDIO_TARGET;     // the next level's index (counts on)
     uint32_t audioResyncs = 0, audioTop = PWM_WRAP;
     uint16_t audioLast = static_cast<uint16_t>((PWM_WRAP + 1) / 2);
+    // the mute (audioMuted): the output fades to its own average (no DC step, so no click)
+    // over 1024 frames (~4 ms), and back. The average follows the output slowly (4096 frames).
+    int32_t audioGain = 1024;           // 0-1024
+    int32_t audioDc = 32768 << 8;       // the output's average, x256
+    constexpr int32_t OUT_GAIN = 2;     // the output gain around that average (see the frames)
+    uint8_t shownMuted = 0;             // printed on the console
     // the PWM period in 1/65536 CPU cycles (TOP + 1): measured from the frames each second
     uint32_t audioPeriod = (PWM_WRAP + 1) << 16, audioDither = 0;
     bool audioLocked = false;           // audioPeriod measured at least once
@@ -1318,10 +1700,57 @@ void core1Main()
     // a switch while running: the filter stops for the build (core 0 goes on, the ring drops
     // frames and resyncs afterwards). The pulldowns are refilled in place (static, no
     // allocation) at the build's end; core 0 then takes the new voice DACs and the model.
+    // The audio is muted meanwhile: the DMA keeps playing the ring in a loop, so the whole
+    // ring holds the last level (a steady level is silence past the output capacitor; the
+    // last ~4 ms of sound would otherwise repeat as a buzz for the build's ~1.2 s). After
+    // the build the ring is half full again from the DMA's position, as after an underrun.
     auto switchProfile = [&](int profile) {
+        for (uint16_t& x : audioRing)
+            x = audioLast;
+        // A 6581 build takes ~43 KB of heap (residfp's SID and its filter config). With the
+        // 40 KB pulldown table held there were ~40 KB left after an 8580 boot: the build ran
+        // out and hung (to BOOTSEL). Core 0 lets go of the table for the build (combined
+        // waveforms play plain meanwhile; the sound is muted anyway), and fillPulldownsFor
+        // takes it again at the build's end. Without core 0's answer (busy in a self-test)
+        // the table stays, as before.
+        if (pulldowns)
+        {
+            fakePulldowns = nullptr;    // the OSC3 fake (this core's interrupt) too
+            pulldownsDropped = false;
+            __dmb();
+            pulldownsDropRequest = true;
+            const uint32_t t0 = time_us_32();
+            while (!pulldownsDropped && time_us_32() - t0 < 100000u)
+                tight_loop_contents();
+            pulldownsDropRequest = false;
+            if (pulldownsDropped)
+            {
+                std::free(pulldowns);
+                pulldowns = nullptr;
+                pulldownKind = -1;
+            }
+            else
+                fakePulldowns = pulldowns;
+        }
+#if PICOSID_HEAP_TRACE
+        {
+            const struct mallinfo m = mallinfo();
+            printf("# switch to %d: arena %lu, in use %lu, free %lu, sbrk room %lu\n", profile,
+                   (unsigned long)m.arena, (unsigned long)m.uordblks, (unsigned long)m.fordblks,
+                   (unsigned long)(0x20080000u - reinterpret_cast<uintptr_t>(&__end__) - m.arena));
+            tracePump();
+        }
+#endif
         buildFeeds = true;      // the watchdog and USB go on during the build
         buildProfile(profile);
         buildFeeds = false;
+        {
+            const uint32_t read = audioRead();
+            for (uint32_t i = 0; i < AUDIO_TARGET; i++)
+                audioRing[(read + 8 + i) & (AUDIO_RING_SIZE - 1)] = audioLast;
+            audioWrite = read + 8 + AUDIO_TARGET;
+            audioFillAvg = int32_t(AUDIO_TARGET) << 8;
+        }
         restartActive();
         __dmb();
         tablesChanged = true;
@@ -1350,7 +1779,10 @@ void core1Main()
     uint32_t lastIdle = 0, lastStatusT = 0;
     uint32_t resyncs = 0;
     uint32_t seenCount[8] = {};
+    uint32_t outMin = 65535, outMax = 0;    // the filter output's range since the last stats line
     bool usbSeen = false;
+    potSetModes(cfg.s.potMode, cfg.s.potTrim);  // the saved ones (cfg is set before the cores start)
+    potPioStart();                      // the paddles, from power-on (quiet: 'm' prints)
     for (;;)
     {
         // at most 256 entries (~0.8 ms of sound), then USB and the watchdog get their turn
@@ -1373,7 +1805,23 @@ void core1Main()
                 }
                 if (!testing)       // the self-test runs faster than the PWM
                 {
-                    audioLast = static_cast<uint16_t>((static_cast<uint32_t>(out) * (PWM_WRAP + 1)) >> 16);
+                    const int32_t gainTo = audioMuted ? 0 : 1024;
+                    if (audioGain != gainTo)
+                        audioGain += audioGain < gainTo ? 1 : -1;
+                    audioDc += ((int32_t(out) << 8) - audioDc) >> 12;
+                    if (out < outMin) outMin = out;
+                    if (out > outMax) outMax = out;
+                    // the output gain (x2, +6 dB) and the mute fade, around the output's average
+                    // so the level stays centred, then the soft limiter for the peaks that x2
+                    // takes past the PWM's range (Fortress of Narzod on an 8580 profile reaches
+                    // 52000-63000 around ~30000 before the gain); the clamp is the last guard,
+                    // so a level never wraps. A real 8580 is still ~7.5 dB louder
+                    const int32_t dc = audioDc >> 8;
+                    int32_t d = ((int32_t(out) - dc) * audioGain * OUT_GAIN) >> 10;
+                    d = d >= 0 ? softLimit(d, 65535 - dc) : -softLimit(-d, dc);
+                    int32_t level = dc + d;
+                    level = level < 0 ? 0 : (level > 65535 ? 65535 : level);
+                    audioLast = static_cast<uint16_t>((static_cast<uint32_t>(level) * (PWM_WRAP + 1)) >> 16);
                     audioRing[audioWrite++ & (AUDIO_RING_SIZE - 1)] = audioLast;
                 }
                 frames++;
@@ -1415,12 +1863,14 @@ void core1Main()
                     restart8580(&built.p8, builtEnv);       // the active 8580 profile
                 else if (activeProfile == referenceProfile)
                     restart(&built.p6, builtEnv);
+#if !PICOSID_LEAN
                 else
                 {
                     printf("# self-test: on the PC's profile %d from flash (profile %d is in use)\n",
                            referenceProfile, activeProfile);
                     restart(reference(), pfEnvDAC);
                 }
+#endif
                 stepHash = 2166136261u;
                 steps = 0;
                 testing = true;
@@ -1499,6 +1949,11 @@ void core1Main()
         tud_task();
         textPump();
 
+        if (audioMuted != shownMuted)
+        {
+            shownMuted = audioMuted;
+            printf("# output %s\n", shownMuted ? "muted (command $09)" : "unmuted");
+        }
         // configuration commands from core 0 (the mailbox)
         {
             bool changed = false;
@@ -1533,13 +1988,22 @@ void core1Main()
                     }
                 }
                 printSettings(s, potRaw);
+                // the POT modes: their windows and scales (a running measurement restarts)
+                {
+                    const uint32_t w0 = potWindow[0], w1 = potWindow[1];
+                    potSetModes(s.potMode, s.potTrim);
+                    if (potRunning && (w0 != potWindow[0] || w1 != potWindow[1]))
+                        potPioStart();
+                }
                 // a new profile: built here, the filter stopped meanwhile (core 0 goes on,
-                // the ring drops frames and resyncs afterwards). The sample loudness and the
-                // POTs aren't used yet.
+                // the ring drops frames and resyncs afterwards). The sample loudness, the raw
+                // POT readout and the calibration aren't used yet.
                 if (s.profile != activeProfile && s.profile < pf_profile_count())
                     switchProfile(s.profile);
             }
         }
+        if (fwRequest)
+            runUpdate(audioLast);
 #if PICOSID_BOOTSEL_FALLBACK
         // a fresh flash that never got USB up: back to BOOTSEL for the next one. Only on
         // the first boot after a UF2 copy, so the C64 without a PC (or a PC that sleeps)
@@ -1669,6 +2133,8 @@ void core1Main()
         static absolute_time_t nextProbe;
         if (key == 'p' || key == 'P')
         {
+            if (potRunning)
+                potPioStop();           // the probes take the pins ('m' starts it again)
             if (key == 'p')
                 probing = !probing;
             if (probing || key == 'P')
@@ -1733,12 +2199,16 @@ void core1Main()
             nextProbe = delayed_by_ms(nextProbe, 250);
             potLevelPrint();
         }
-        // 'm': the PIO POT measurement on/off (the probes above take the pins back: 'm' off first)
+        // 'm': the PIO POT measurement off / on with the counts printed (it starts at power-on,
+        // quiet; the probes above take the pins back: 'm' off first)
         static absolute_time_t nextPotPrint;
+        static bool potPrint = false;
         if (key == 'M')
         {
-            POT_WINDOW = POT_WINDOW == 255 ? 4095 : 255;
-            printf("# pot window %lu (restart m)\n", (unsigned long)POT_WINDOW);
+            potWide = !potWide;
+            potSetModes(cfg.s.potMode, cfg.s.potTrim);
+            printf("# pot windows %lu/%lu (restart m)\n", (unsigned long)potWindow[0],
+                   (unsigned long)potWindow[1]);
         }
         if (key == 'm')
         {
@@ -1747,15 +2217,16 @@ void core1Main()
             else
             {
                 potPioStart();
+                potPrint = true;
                 nextPotPrint = get_absolute_time();
             }
-            printf("# pot pio %s (window %lu Phi2 cycles, %s)\n", potRunning ? "on" : "off",
-                   (unsigned long)POT_WINDOW, potPullName[potPull]);
+            printf("# pot pio %s (windows %lu/%lu Phi2 cycles, %s)\n", potRunning ? "on" : "off",
+                   (unsigned long)potWindow[0], (unsigned long)potWindow[1], potPullName[potPull]);
         }
         if (potRunning)
         {
             potPioPoll();
-            if (absolute_time_diff_us(nextPotPrint, get_absolute_time()) >= 0)
+            if (potPrint && absolute_time_diff_us(nextPotPrint, get_absolute_time()) >= 0)
             {
                 nextPotPrint = delayed_by_ms(nextPotPrint, 250);
                 potPioPrint();
@@ -1792,6 +2263,10 @@ void core1Main()
         }
         // the self-test of the active chip: a 6581 profile's on the reference profile (its
         // average pulldowns: every 6581 profile's, the same table), an 8580's on itself
+#if PICOSID_LEAN
+        if (key == 't')
+            printf("# no self-test in this build (PICOSID_LEAN)\n");
+#else
         if (key == 't' && !testRequest && !testPulldowns)
         {
             test8580 = active8580;
@@ -1807,6 +2282,7 @@ void core1Main()
             __dmb();
             testRequest = true;
         }
+#endif
         if (!testRequest && testPulldowns)      // core 0 is done with them
         {
             testPulldowns = nullptr;
@@ -1855,7 +2331,7 @@ void core1Main()
                 1000u - static_cast<uint32_t>(uint64_t(idleDelta) * 1000u / spanDelta);
             printf("# %lu frames/s, core 0 busy %lu.%lu%%, dropped %lu, PIO stalls %lu, bus lag max "
                    "%lu/1024, core 0 waits %lu, ring max %lu, resyncs %lu, audio fill %lu, PWM "
-                   "period %lu.%03lu, audio resyncs %lu\n",
+                   "period %lu.%03lu, audio resyncs %lu, out %lu-%lu dc %ld\n",
                    (unsigned long)(frames - lastFrames), (unsigned long)(busyPermille / 10),
                    (unsigned long)(busyPermille % 10), (unsigned long)(dropped - lastDropped),
                    (unsigned long)(stalls - lastStalls), (unsigned long)busLagMax,
@@ -1863,7 +2339,10 @@ void core1Main()
                    (unsigned long)resyncs,
                    (unsigned long)((audioWrite - audioRead()) & (AUDIO_RING_SIZE - 1)),
                    (unsigned long)(audioPeriod >> 16),
-                   (unsigned long)(((audioPeriod & 0xffff) * 1000u) >> 16), (unsigned long)audioResyncs);
+                   (unsigned long)(((audioPeriod & 0xffff) * 1000u) >> 16), (unsigned long)audioResyncs,
+                   (unsigned long)outMin, (unsigned long)outMax, (long)(audioDc >> 8));
+            outMin = 65535;
+            outMax = 0;
             lastFrames = frames;
             lastIdle = idle;
             lastStatusT = t;
@@ -1950,16 +2429,20 @@ int main()
     }
 
     // the saved settings (before the cores start: the flash is free)
-    // the default profile: the reference, so a fresh board checks its own build at once
+    // the default profiles: each model's average (6581: 22 chips, profile 0; 8580: 10 chips,
+    // the first 8580); the reference profile is found for the build check
     sc_init(&cfg, pf_profile_count());
     for (int i = 0; i < pf_profile_count(); i++)
         if (std::strcmp(pf_profile_name(i), pfParamsProfile) == 0)
             referenceProfile = i;
-    cfg.defaultProfile = static_cast<uint8_t>(referenceProfile < 0 ? 0 : referenceProfile);
-    if (!sl_load(&settingsFlash, &cfg.s))
-        cfg.s.profile = cfg.defaultProfile;
-    if (cfg.s.profile >= cfg.profileCount)
-        cfg.s.profile = cfg.defaultProfile;
+    cfg.defaultProfile = 0;
+    // the 8580s follow the 6581s
+    cfg.first8580 = pf_profile6581_count();
+    cfg.default8580 = static_cast<uint8_t>(cfg.first8580 < cfg.profileCount ? cfg.first8580 : 0);
+    if (sl_load(&settingsFlash, &cfg.s))
+        sc_settle(&cfg);                // older records: the model from their profile
+    else
+        sc_reset(&cfg);
     sl_maintain(&settingsFlash, &cfg.s);    // a full log is erased now, not during play
 
     waves = reSIDfp::WaveformCalculator::getInstance()->getWaveTable();
@@ -1968,6 +2451,7 @@ int main()
     sink.sh = &shared;
     sink.lossy = true;                  // on the bus core 0 never waits for core 1
     core0.init(&sink, builtOsc, builtEnv, (*waves)[0], pulldowns, rateDiv(), !active8580);
+    core0.muteFlag = &audioMuted;
 
     // USB: started here (stdio_usb_init refuses any core but the default alarm pool's, and
     // on core 1 it returned false without starting USB: no console in the first builds),

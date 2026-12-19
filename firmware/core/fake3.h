@@ -41,6 +41,8 @@ typedef struct fake3
 /* the pulldown table for a waveform (pvoice.c's choice) */
 static inline const int16_t *fake3_pulldown(const int16_t *t, uint8_t waveform)
 {
+    if (t == 0)
+        return 0;               /* no tables (during a profile build) */
     switch (waveform & 7)
     {
     case 3: return t + 0 * 4096;

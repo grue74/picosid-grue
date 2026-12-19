@@ -1,11 +1,13 @@
 ; picoconf: the picosid configuration tool for the C64 (docs/config-protocol.md).
 ;
-; Main screen: the board's model and profile (read back with command $08), the profile list
-; (CRSR up/down, RETURN switches), S saves the settings as the power-on defaults, D goes
-; back to the defaults, P opens the paddle screen, Q or RUN/STOP quits to BASIC.
+; Main screen: the board's model and profile (read back with command $08), each model's
+; default profile, the profile list (CRSR up/down; RETURN plays the profile under the
+; cursor and makes it the default for its model: 6581 or 8580), M switches the model (to
+; the other model's default), S saves the settings as the power-on defaults, D goes back
+; to the defaults, P opens the paddle screen, Q or RUN/STOP quits to BASIC.
 ;
-; Paddle screen: POTX/POTY of both control ports live, the POT modes (X/Y cycle them) and
-; the calibration (C: port 1, 2: port 2): each paddle turned to the end that should read 0,
+; Paddle screen: POTX/POTY of both control ports live, the POT modes (X/Y cycle them), the
+; paddle range trim (+/-: -10..+10, ~2% of the scale a step) and the calibration (C: port 1, 2: port 2): each paddle turned to the end that should read 0,
 ; then the one that should read 255, each confirmed with SPACE or the paddle's fire button.
 ; ← goes back. It runs with interrupts off: the KERNAL's keyboard scan would switch the
 ; POT lines between the ports (CIA 1 port A bits 6/7).
@@ -39,6 +41,8 @@ CMD_POT_X    = $04
 CMD_POT_Y    = $05
 CMD_POT_RAW  = $06
 CMD_SHOW     = $08
+CMD_MODEL    = $0a              ; 0: 6581, 1: 8580 (that model's default profile plays)
+CMD_POT_TRIM = $0d              ; the paddle range trim, -10..+10 (a signed byte)
 CMD_CAL      = $10              ; $10-$17: X min, X max, Y min, Y max, low byte first
 CMD_DEFAULTS = $7f
 SAVE_MAGIC   = $a5
@@ -48,6 +52,12 @@ SHOW_POT_X   = 2
 SHOW_POT_Y   = 3
 SHOW_CAL     = 5                ; 5-12: the calibration bytes, as commands $10-$17
 SHOW_COUNT   = 13
+SHOW_MODEL   = 14               ; 14-16: the model, the 6581's and the 8580's default
+SHOW_DEF6581 = 15
+SHOW_DEF8580 = 16
+NO_DEFAULT   = $ff              ; def6581/def8580: a firmware without the models
+SHOW_POT_TRIM = 18
+TRIM_MAX     = 10
 ANSWER_SIGN  = $50              ; 'P' in ASCII: every answer's first byte
 POT_MODES    = 4
 
@@ -62,6 +72,7 @@ scr     = $fd                   ; a screen address (print_*)
 
 ; ---------------------------------------------------------------- screen layout
 
+DEFAULTS_ROW = 3                ; the models' defaults
 LIST_ROW    = 4                 ; the profile list's first row
 LIST_ROWS   = 17                ; and its height
 STATUS_ROW  = 22
@@ -121,6 +132,8 @@ main_loop
         beq _save
         cmp #$44                ; D
         beq _defaults
+        cmp #$4d                ; M
+        beq _to_model
         cmp #$50                ; P
         beq _to_paddles
         cmp #$51                ; Q
@@ -130,6 +143,8 @@ main_loop
         bne main_loop
 _to_paddles
         jmp _paddles
+_to_model
+        jmp _model
 _to_quit
         jmp quit
 
@@ -166,7 +181,12 @@ _use
         jsr draw_main
         lda #<msg_switched
         ldy #>msg_switched
-        jsr status
+        ldx def6581             ; a firmware with the models: say what else changed
+        cpx #NO_DEFAULT
+        beq +
+        lda #<msg_default
+        ldy #>msg_default
++       jsr status
         jmp main_loop
 
 ; S: the settings as the power-on defaults
@@ -205,6 +225,38 @@ _defaults
 _not_sure
         lda #<msg_empty
         ldy #>msg_empty
+        jsr status
+        jmp main_loop
+
+; M: the other model, its default profile (a build, as RETURN's); firmwares without the
+; models don't know the command
+_model
+        lda def6581
+        cmp #NO_DEFAULT
+        bne +
+        lda #<msg_no_models
+        ldy #>msg_no_models
+        jsr status
+        jmp main_loop
++       lda #<msg_building
+        ldy #>msg_building
+        jsr status
+        ldx #1                  ; 6581 now: to the 8580
+        lda model
+        cmp #$38                ; '8'
+        bne +
+        ldx #0
++       lda #CMD_MODEL
+        jsr send_command
+        lda #90                 ; 1.5 s
+        jsr wait_jiffies
+        jsr read_board
+        lda active
+        sta cursor
+        jsr scroll_to_cursor
+        jsr draw_main
+        lda #<msg_switched
+        ldy #>msg_switched
         jsr status
         jmp main_loop
 
@@ -314,8 +366,10 @@ _found
         clc
         rts
 
-; Reads the board: the model (identify), the profile count and the active profile.
-; Out: model (' ' if none), profile_count (the tool's own list if no board), active.
+; Reads the board: the model (identify), the profile count, the active profile and the
+; models' defaults.
+; Out: model (' ' if none), profile_count (the tool's own list if no board), active,
+; def6581/def8580 (NO_DEFAULT: no board, or a firmware without the models).
 ; Clobbers A, X, Y.
 read_board
         jsr identify
@@ -326,6 +380,9 @@ read_board
         sta profile_count
         lda #0
         sta active
+        lda #NO_DEFAULT
+        sta def6581
+        sta def8580
         lda model
         cmp #$20
         beq _done
@@ -339,6 +396,18 @@ read_board
         jsr show_item
         bcs _done
         sta active
+        ; the defaults: both, or neither (an older firmware doesn't answer)
+        lda #SHOW_DEF6581
+        jsr show_item
+        bcs _done
+        pha
+        lda #SHOW_DEF8580
+        jsr show_item
+        tax
+        pla
+        bcs _done
+        sta def6581
+        stx def8580
 _done
         rts
 
@@ -413,6 +482,26 @@ _board
         jsr print
         lda active
         jsr print_dec
+        ; row 3: the models' defaults (a firmware with the models)
+        lda def6581
+        cmp #NO_DEFAULT
+        beq _help
+        ldx #DEFAULTS_ROW
+        ldy #1
+        lda #<txt_defaults
+        sta ptr
+        lda #>txt_defaults
+        sta ptr+1
+        jsr print_at
+        lda def6581
+        jsr print_dec
+        lda #<txt_defaults2
+        sta ptr
+        lda #>txt_defaults2
+        sta ptr+1
+        jsr print
+        lda def8580
+        jsr print_dec
 _help
         ldx #23
         ldy #1
@@ -431,7 +520,8 @@ _help
         jmp draw_list
 
 ; Draws the profile list window: number, name and the filter's class (light / mid / dark),
-; the cursor's row reversed, the active profile marked with '*' in yellow.
+; the cursor's row reversed, the active profile marked with '*' in yellow, the models'
+; default profiles with '+'.
 ; Clobbers A, X, Y.
 draw_list
         lda #0
@@ -456,9 +546,19 @@ _line
         adc list_top
         sta shown
         cmp profile_count
-        bcs _next
-        ; '*' for the active one
-        cmp active
+        bcc +
+        jmp _next               ; past the end: an empty row (too far for a branch)
++       ; '+' for a model's default (column 0), '*' for the active one (column 1)
+        cmp def6581
+        beq _default
+        cmp def8580
+        bne +
+_default
+        ldy #0
+        lda #$2b                ; '+'
+        sta (scr),y
+        lda shown
++       cmp active
         bne +
         ldy #1
         lda #$2a                ; '*'
@@ -583,6 +683,21 @@ _loop
         ldx #1
         jsr next_mode
         jmp _loop
++       ; + / -: the paddle range trim one step up / down (+: column 5 row 0, -: row 3)
+        lda #$df
+        ldx #$01
+        jsr key_down
+        beq +
+        lda #1
+        jsr trim_step
+        jmp _loop
++       lda #$df
+        ldx #$08
+        jsr key_down
+        beq +
+        lda #$ff
+        jsr trim_step
+        jmp _loop
 +       ; C / 2: calibrate port 1 / port 2
         lda #$fb
         ldx #$10
@@ -594,10 +709,33 @@ _loop
 +       lda #$7f
         ldx #$08
         jsr key_down
-        beq _loop
-        lda #PORT2_SELECT
+        bne +
+        jmp _loop
++       lda #PORT2_SELECT
         jsr calibrate
         jmp _loop
+
+; The paddle range trim one step (A: 1 up, $ff down), kept in -10..+10, sent and shown.
+; A firmware without the trim (trim_known 0): nothing. Clobbers A, X, Y.
+trim_step
+        ldx trim_known
+        beq _done
+        sta trim_delta          ; wait_release clobbers A
+        jsr wait_release
+        lda trim_delta
+        clc
+        adc pot_trim
+        cmp #TRIM_MAX+1         ; +11: too far up
+        beq _done
+        cmp #$100-TRIM_MAX-1    ; -11: too far down
+        beq _done
+        sta pot_trim
+        tax
+        lda #CMD_POT_TRIM
+        jsr send_command
+        jsr draw_paddles
+_done
+        rts
 
 ; The next POT mode for an axis, sent and shown.
 ; X: 0 = X, 1 = Y. Clobbers A, X, Y.
@@ -634,7 +772,16 @@ read_pot_settings
         lda #SHOW_POT_Y
         jsr show_item
         sta pot_mode+1
+        ; the trim: an older firmware doesn't answer (trim_known stays 0)
         lda #0
+        sta trim_known
+        sta pot_trim
+        lda #SHOW_POT_TRIM
+        jsr show_item
+        bcs +
+        sta pot_trim
+        inc trim_known
++       lda #0
         sta cal_index
 -       lda cal_index
         clc
@@ -710,7 +857,30 @@ draw_paddles
         jsr print_at
         ldx #4
         jsr print_cal_pair
-        ; help
+        ; the range trim (a firmware that has it)
+        lda trim_known
+        beq _help
+        ldx #13
+        ldy #1
+        lda #<txt_trim
+        sta ptr
+        lda #>txt_trim
+        sta ptr+1
+        jsr print_at
+        jsr print_trim
+        lda #<txt_trim2
+        sta ptr
+        lda #>txt_trim2
+        sta ptr+1
+        jsr print
+        ldx #20
+        ldy #1
+        lda #<txt_phelp0
+        sta ptr
+        lda #>txt_phelp0
+        sta ptr+1
+        jsr print_at
+_help
         ldx #21
         ldy #1
         lda #<txt_phelp1
@@ -760,6 +930,32 @@ print_cal_pair
         ldx cal_index
         lda cal_bytes+2,x
         jmp print_hex
+
+; Prints pot_trim signed: "+3", "-10", "0". Clobbers A, X, Y.
+print_trim
+        lda pot_trim
+        beq _digits             ; 0: no sign
+        bpl _plus
+        lda #$2d                ; '-'
+        jsr put_char
+        lda #0
+        sec
+        sbc pot_trim            ; the magnitude
+        jmp _digits
+_plus
+        lda #$2b                ; '+'
+        jsr put_char
+        lda pot_trim
+_digits
+        cmp #10
+        bcc +
+        sbc #10                 ; carry set here: 10 -> "1" and "0"
+        pha
+        lda #$31                ; '1'
+        jsr put_char
+        pla
++       ora #$30
+        jmp put_char
 
 ; Prints a POT mode's name. A: the mode. Clobbers A, X, Y.
 print_mode
@@ -1201,7 +1397,7 @@ p9      .null "6581 0586 Rixa"
 p10     .null "6581R3 4885 Rixa"
 p11     .null "6581R3 4885 grue"
 p12     .null "6581R3 0686 grue"
-p13     .null "6581R4AR 3488 grue, default"
+p13     .null "6581R4AR 3488 grue"
 p14     .null "6581R4AR 3488 grue (dead)"
 p15     .null "6581R4AR 5286 Trurl"
 p16     .null "6581R4AR 4486 Trurl"
@@ -1266,9 +1462,11 @@ txt_board    .null "Board: picosid, model "
 txt_6581     .null "6581"
 txt_8580     .null "8580"
 txt_board2   .null ", profile"
+txt_defaults .null "Default (+): 6581"
+txt_defaults2 .null ", 8580"
 txt_no_board .null "No picosid found (commands sent anyway)"
-txt_help1    .null "CRSR: move  RETURN: use  S: save"
-txt_help2    .null "D: defaults  P: paddles  Q: quit"
+txt_help1    .null "CRSR: move  RETURN: use  M: 6581/8580"
+txt_help2    .null "S: save D: defaults P: paddles Q: quit"
 txt_paddles  .null "picosid paddles"
 txt_ports    .null "Port 1               Port 2"
 txt_mode_x   .null "POT X mode: "
@@ -1277,11 +1475,16 @@ txt_cal_x    .null "X calibration: "
 txt_cal_y    .null "Y calibration: "
 txt_min      .null "min $"
 txt_max      .null " max $"
+txt_trim     .null "Range trim: "
+txt_trim2    .null "  (about 2% a step)"
+txt_phelp0   .null "+, -: paddle range: up reaches 255 sooner"
 txt_phelp1   .null "X, Y: the next mode for that axis"
 txt_phelp2   .null "C: calibrate port 1   2: port 2"
 txt_phelp3   .null "_: back (S on the main screen saves)"
 msg_building .null "Building the profile..."
 msg_switched .null "Done."
+msg_default  .null "Done: now its model's default (+)."
+msg_no_models .null "This firmware has no 6581/8580 defaults."
 msg_saved    .null "Saved as the power-on settings."
 msg_sure     .null "Back to the defaults? (Y/N)"
 msg_defaults .null "Defaults (not saved: S saves)."
@@ -1293,6 +1496,8 @@ msg_calibrated .null "Calibrated. S on the main screen saves."
 model         .byte 0           ; '6'/'8' (ASCII), ' ' = no picosid
 profile_count .byte 0
 active        .byte 0           ; the board's profile
+def6581       .byte 0           ; the 6581's default profile (NO_DEFAULT: unknown)
+def8580       .byte 0           ; the 8580's
 cursor        .byte 0           ; the profile under the cursor
 list_top      .byte 0           ; the first profile in the list window
 line          .byte 0           ; draw_list: the window row
@@ -1303,6 +1508,9 @@ key_bit       .byte 0           ; key_down's row bit
 pot_mode      .byte 0, 0        ; the POT modes, X and Y
 pot_x         .word 0           ; the last read (raw: 16-bit)
 pot_y         .word 0
+pot_trim      .byte 0           ; the paddle range trim (signed, -10..+10)
+trim_known    .byte 0           ; 1: the firmware has the trim
+trim_delta    .byte 0           ; trim_step: the step (1 or $ff)
 raw_mode      .byte 0           ; the raw readout is on
 cal_port      .byte 0           ; calibrate: the port select value
 cal_index     .byte 0           ; calibrate: the step; also a loop counter

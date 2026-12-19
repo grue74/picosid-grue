@@ -73,7 +73,8 @@ typedef struct pv_sid
 
 /* the constructor state of residfp's voices, then a reset */
 void pv_init(pv_sid *s, int is6581, const int16_t *waveTables, const int16_t *pulldownTables);
-/* other pulldown tables (a profile switch), the voices as they are */
+/* other pulldown tables (a profile switch), the voices as they are; NULL: none for now
+ * (combined waveforms play as plain ones until tables come again) */
 void pv_set_pulldowns(pv_sid *s, const int16_t *pulldownTables);
 /* A switch to the other chip model (a profile switch): its pulldowns, and what the model
  * decides at a control register write (the 6581's sawtooth MSB pulldown). The voices play

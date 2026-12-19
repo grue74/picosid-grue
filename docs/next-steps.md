@@ -263,7 +263,8 @@ Estimates, not measurements (one compiled prototype, instruction count only).
   arena; pfilter8580 is cheaper).
   - Waveform tables per model are generated at build time.
   - Selection: USB first, then our own commands on $1D-$1F.
-  - Don't answer the PD-SID's own 'P','D' detect: its updater would try to flash us.
+  - The PD-SID's own 'P','D' detect: answered since 2026-12-19 (the U64 shows "PDsid";
+    config-protocol.md); its updater may take us for a PD-SID but can't flash us.
   - GPIO 9 jumper as the boot default; the config in our own flash sector with a CRC.
   - Switching: a short mute ramp while core 1 builds.
 - **Flagged:**
@@ -795,6 +796,22 @@ profile switch).
     music; reSIDfp (stock and grue) is quiet, the picosid follows it. Which is right: the
     real chip decides (a recording of DigiPiece on the user's R4AR).
 
+## The Ultimate 64 menu (2026-12-19, on the user's U64E-II)
+
+U64 firmware work in a local worktree of 1541ultimate, branch
+`feat/picosid`, not pushed upstream:
+
+- Detection: the "PICOSID" identify before the PD-SID detect; the socket shows as "picosid".
+- Settings page "SID Socket N: picosid": Profile (read from the board), Save as Board
+  Default, Autoconfig 6581 / 8580 Profile (U64 flash): the SID player switches the board to
+  the profile for the tune's chip.
+- Menu mute: the user's socket audio is jumpered as dry out (straight from the socket, past
+  the U64's mixer), so a held note went on in the menu. picosid command $09 (34e3e7f) fades
+  the output; the U64 sends it on freeze/unfreeze. **Works** (the user, 2026-12-19).
+- Profile switch mutes the output during the build (0480411): heard as better.
+
+Not yet tried on the board: the autoconfig profiles with the SID player. Not done: U2+ support.
+
 ## D. Later: the FPGA
 
 1. Talk to Gideon (licensing, interest).
@@ -824,41 +841,8 @@ profile switch).
     3ed44c5-or-later and pressing i shows it.
 - **6581 self-test on the board: MATCH, 260.8 CPU cycles per SID cycle** (budget 280;
   ~248 before the 8580 branches in the fast path).
-- **Paddles:** our probes read GPIO 28/29 as "sense only" (pull-up 3.2 V, pull-down 0 V,
-  driving low seemed to discharge nothing). Plan: drive and sense the same pin, no
-  pulls, as a SID does: ~256 Φ2 cycles low, then count until the pin reads high. The
-  probes may have been masked by their pulls (pull-down by default; 'x' ran with
-  pull-ups), or by the C64 side (at the BASIC prompt the keyboard
-  scan switches $DC00 bits 6-7, so the paddle is connected only part of the time).
-  **New: 'm'** (runs on the board) starts our own PIO measurement on PIO0 (one SM per
-  pot, the same timing, a window of 4095 Φ2 cycles) and prints the counts 4 times a
-  second (last, min-max, measurements, "never high"); $D419/$D41A read the count (at most
-  255), so picoconf's paddle screen shows it too. To try: 'm' with a paddle program
-  running (or picoconf's paddle screen), turn each paddle end to end. Turn 'm' off before
-  the old probes (p, P, x take the pins back).
-  First run (2026-12-18, U64, a program holding $DC00 at port 1, then port 2): ~228
-  measurements a second, as expected, but every one "never high" on both pins: the pin
-  stays low after the release. Either no paddle was plugged in, or the U64 doesn't pass
-  the POT lines to the socket (Paddle Override), or the line needs something else. To
-  check with paddles plugged in.
-  Second run (2026-12-18, paddles in port 1, the U64's Joystick Swapper set from
-  "Swapped" back to "Normal", Paddle Override Disabled, $DC00 = $7F checked: port 1):
-  - 'm' with no pull: still never high. 'm' with the pull-up ('u'): high after 2 cycles,
-    whatever the paddle.
-  - The ADC levels with no pull: X 1.48-1.51 V, Y 0.98-1.00 V, **flat while the user
-    turned both paddles end to end** (35 s log). So the paddles don't reach GPIO 28/29 in
-    this setup at all; the levels come from the board's network (or the U64 side).
-  - The user: the original firmware did read the paddles in this setup; the POT pins do
-    reach the socket (no U64 firmware question).
-  - Third round (2026-12-18), all flat while the user turned both paddles:
-    - GPIO 9 (the ENV FIX pads) pulled up ('e'): X 1.48-1.50 V, Y 0.98-1.02 V, flat.
-    - RP2350-E9: the chip is stepping A3 (E9 present). 'A' (both pins analog only, the
-      input buffer off): X 1.43-1.47 V, Y 0.93-0.96 V, flat. Not E9.
-    - The levels are steady (not a drifting floating node): something holds each line.
-  - **Next (needs the user):** a multimeter on socket pins 24/23 to GND while a paddle
-    turns (our firmware idle): moving = the break is on the PD-SID between socket and chip;
-    flat at ~1.45 V = the paddle doesn't reach the socket here. Or a measured control run
-    of the original: a C64 program copying $D419/$D41A to the screen, read over the U64's
-    REST API while the paddles turn (flash the original, then ours back; may need BOOT).
-- U64 notes: Paddle Override Enabled = the U64 answers $D419/$D41A itself (works); only
-  socket 1 is enabled.
+- **Paddles: done (2026-12-19).** picosid measures POT X/Y as a SID does (PIO on GPIO 28/29:
+  ~256 Phi2 cycles low, then the count until the pin reads high), with the POT modes
+  (as a SID, Commodore, Atari, calibrated), a range trim, and the calibration in
+  picoconf. Tested in a C128 with Commodore paddles. On the Ultimate 64 Elite-II the
+  paddles don't reach the SID sockets (GideonZ/1541ultimate#1215).

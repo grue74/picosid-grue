@@ -51,6 +51,8 @@ struct Checker
 
     uint64_t fastBatches = 0, batches = 0;
     uint64_t reasons[14] = {};
+    uint64_t general[3] = {};       ///< batches per voice outside waveFast3's plain loop
+
 
     void printReasons() const
     {
@@ -61,7 +63,9 @@ struct Checker
         for (int b = 0; b < 14; b++)
             if (reasons[b])
                 std::printf(" %s %.1f%%,", names[b], 100.0 * reasons[b] / batches);
-        std::printf("\n");
+        std::printf("\n  outside the plain wave loop: voice 1 %.1f%%, voice 2 %.1f%%, voice 3 %.1f%%\n",
+                    100.0 * general[0] / batches, 100.0 * general[1] / batches,
+                    100.0 * general[2] / batches);
     }
 
     bool step()
@@ -78,6 +82,14 @@ struct Checker
         uint16_t w[3][3];
         uint8_t pe[3][3];
         const int why = pv_slow_reasons(&pv);
+        // waveFast3's plain loop: a waveform, no test bit, no pulldown, no MSB pulldown
+        for (int i = 0; i < 3; i++)
+        {
+            const pv_voice& p = pv.v[i];
+            if (!(p.waveform != 0 && !p.test && p.pulldown == NULL
+                  && !(p.msbPulldown && p.waveform != 2)))
+                general[i]++;
+        }
         for (int b = 0; b < 14; b++)
             if (why & (1 << b))
                 reasons[b]++;

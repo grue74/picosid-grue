@@ -22,7 +22,8 @@ measurements on it. How picosid uses the pins is at the top of
 ## Top side (photo `docs/photos/pdsid-top.jpeg`)
 
 - **RP2354A** (QFN-60, 30 GPIOs, 2 MB flash inside), marked "RP2354A0A4". The chip's own
-  ID register reads stepping A3 (`i` in picosid), so the RP2350-E9 erratum applies.
+  ID register's revision field reads as "A3" in picosid's `i`, but the marking says A4
+  (the two share that field); whether RP2350-E9 applies is unverified (it's fixed in A4).
 - **12.0 MHz crystal**, the SDK default.
 - **"ENV FIX" solder-jumper pads**, below the RP2354; probably GPIO 9 (open on this board:
   pinfinder saw GPIO 9 follow both pulls).
@@ -74,9 +75,9 @@ pinout order:
 - The two 5-pin headers: which pins are GND, QSPI_SS, SWD and 3V3.
 - The audio output stage from GPIO 26 to pin 27: the "361" resistors and the two SOT-23
   transistors next to the socket are the likely parts.
-- **The POT lines:** with our firmware they sit at a steady ~1.45 V (X) and ~0.95 V (Y)
-  whatever the paddles do (docs/next-steps.md, Paddles). Measure socket pins 23/24 with a
-  meter.
+- **The POT lines** (GPIO 28/29): picosid measures them as a SID does (PIO: ~256 Phi2
+  cycles low, then counts until the pin reads high). Paddles work in a C64/C128; on the
+  Ultimate 64 Elite-II they don't reach the SID sockets (picoconf.md).
 - **EXT IN (SID pin 26):** no GPIO. Check with a meter whether it's unconnected or goes
   into the output stage. Reading EXT IN would need a hardware mod (EXT IN to GPIO 27
   through a coupling capacitor and a bias divider). The 8580 digi boost can still be
