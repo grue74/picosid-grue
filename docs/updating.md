@@ -52,9 +52,7 @@ later) running on the board.
 
 1. Put `picoflash.d64` on a disk, an SD2IEC, an Ultimate's drive or the like. It holds
    `PICOFLASH` and the firmware in parts, `PICOSID.UPD1`, `PICOSID.UPD2`, ...: keep them
-   together on the same disk. The firmware on it is the players' build: the same sound,
-   without the console's self-test and the PC reference profile (those are in
-   `picosid.uf2`, for USB).
+   together on the same disk. The firmware on it is the same as `picosid.uf2`.
 2. `LOAD"PICOFLASH",8` (your device number) and `RUN`. On a C128, in C64 mode.
 3. picoflash finds the board (if there are several picosids, it asks which one), shows the
    update's version and size, and asks `Update the board's firmware? (Y/N)`.

@@ -61,6 +61,9 @@ cmake -S . -B build -G Ninja
 ninja -C build            # -> build/picosid.uf2
 ```
 
+That is the development build, with the diagnostics (the console's self-test, the PC
+reference profile). Releases are the players' build: `-DPICOSID_LEAN=ON`.
+
 The SDK fetches and builds `picotool` the first time unless one is installed. The generated
 sources the firmware needs (the profile tables, the self-test dump and its hashes) are in
 `firmware/picosid/gen`; the host tools regenerate them.
