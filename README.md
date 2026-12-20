@@ -19,9 +19,6 @@ Free software under the GNU GPL v2 or later (see `COPYING`), as residfp is.
   in flash.
 - **Audio:** PWM on the board's output, paced by the C64's own clock.
 
-The PD-SID's original firmware isn't open; this project shares none of its code. Learning
-its pinout and timing was all that was needed.
-
 ## Status
 
 Plays on a real C64 (tested in an Ultimate 64 Elite-II's socket and a C128). The paddles
