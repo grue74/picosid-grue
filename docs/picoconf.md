@@ -38,10 +38,11 @@ S: save D: defaults P: paddles Q: quit
   for the 6581 and one for the 8580, and plays the current model's (as SID replacements
   usually do: a 6581/8580 switch, a setting for each). Older picosid firmware has no
   defaults: then the line isn't shown.
-- **The list** has every profile: the 6581s, then the 8580s. Each model's averages come
-  first, then the single chips, each part from light to dark. The number before a name is
-  the profile's number (the one to use from BASIC). `*` and yellow mark the
-  active one, `+` the two defaults. After each name is its filter class:
+- **The list** has the current model's profiles only: in 6581 mode the 6581s, in 8580
+  mode the 8580s (M switches). The averages come first, then the single chips, each part
+  from light to dark. The number before a name is the profile's number (the one to use
+  from BASIC). `*` and yellow mark the active one, `+` the model's default. (With an older
+  picosid firmware that has no models, the list has every profile.) After each name is its filter class:
   - **dark:** a muffled low-pass, like many late 6581s (R4AR).
   - **mid:** in between.
   - **light:** a bright, open filter.
@@ -57,7 +58,7 @@ S: save D: defaults P: paddles Q: quit
 |---|---|
 | CRSR up/down | Move in the list (it scrolls). |
 | RETURN | Use the profile under the cursor. "Building the profile..." appears, and the sound stops for about a second while the board builds it. Then "Done: now its model's default (+).". Choosing an 8580 profile makes the board an 8580, and a 6581 profile makes it a 6581; the profile becomes that model's default. |
-| M | Switch the model: from the 6581's default profile to the 8580's, or back (a build, as RETURN's). |
+| M | Switch the model: from the 6581's default profile to the 8580's, or back (a build, as RETURN's). The list then shows the other model's profiles. |
 | S | Save the current settings as the power-on default: the model, both defaults and the paddle settings. Without it, the board goes back to its saved settings at the next power-on. |
 | D | Back to the firmware's defaults: model 6581, the defaults 0 (6581 average) and 25 (8580 average), the paddles as a SID with no trim. Asks Y/N first. Not saved until S. |
 | P | The paddle screen (see Paddles). |

@@ -1,8 +1,8 @@
 ; picoconf: the picosid configuration tool for the C64 (docs/config-protocol.md).
 ;
 ; Main screen: the board's model and profile (read back with command $08), each model's
-; default profile, the profile list (per model the averages first, then the single chips,
-; each part from light to dark; CRSR up/down; RETURN plays the profile under the
+; default profile, the profile list (the board's model's profiles only: the averages first,
+; then the single chips, each part from light to dark; CRSR up/down; RETURN plays the profile under the
 ; cursor and makes it the default for its model: 6581 or 8580), M switches the model (to
 ; the other model's default), S saves the settings as the power-on defaults, D goes back
 ; to the defaults, P opens the paddle screen, Q or RUN/STOP quits to BASIC.
@@ -416,10 +416,24 @@ read_board
 _done
         ; fall through: the list's rows
 
-; The list's rows: the profiles in picoconf's order (`order`), those the board has.
+; The list's rows: the profiles in picoconf's order (`order`), those the board has, and
+; only the board's model's (M switches the model). A firmware without the models (no M),
+; or no board: every profile.
 ; Out: rows, row_count. Clobbers A, X, Y.
 make_rows
-        ldx #0
+        ldx #0                  ; the whole list
+        lda #NAMES
+        ldy def6581
+        cpy #NO_DEFAULT
+        beq _range
+        ldy model
+        cpy #$38                ; '8'
+        bne +
+        ldx #ORDER_8580         ; the 8580s
+        bne _range
++       lda #ORDER_8580         ; the 6581s
+_range
+        sta row_end
         ldy #0
 -       lda order,x
         cmp profile_count
@@ -427,7 +441,7 @@ make_rows
         sta rows,y
         iny
 +       inx
-        cpx #NAMES
+        cpx row_end
         bne -
         sty row_count
         rts
@@ -1464,7 +1478,8 @@ p36     .null "6581 dark avg (3 chips)"
 p37     .null "6581 medium avg (13 chips)"
 p38     .null "6581 light avg (6 chips)"
 
-; the list's order: per model the averages first, then the single chips, each part from
+; the list's order: the 6581s, then the 8580s (picoconf shows the board's model's part);
+; per model the averages first, then the single chips, each part from
 ; light to dark (the low-pass's brightness, firmware/tools/profileclass.py's last line).
 ; Hz: 38 1600, 0 591, 37 465, 36 224; 20 2501, 12 2059, 7 1825, 19 1536, 3 1300, 21 976,
 ; 1 899, 16 674, 24 602, 11 598, 4 518, 9 505, 15 494, 8 491, 2 452, 10 385, 18 372,
@@ -1474,9 +1489,11 @@ order
         .byte 38, 0, 37, 36                                     ; the 6581 averages
         .byte 20, 12, 7, 19, 3, 21, 1, 16, 24, 11, 4, 9, 15, 8  ; the 6581s
         .byte 2, 10, 18, 23, 13, 17, 22, 6, 14, 5
+order_8580
         .byte 25                                                ; the 8580 average
         .byte 35, 31, 34, 32, 30, 27, 26, 33, 28, 29            ; the 8580s
         .cerror * - order != NAMES, "order: one entry per profile"
+ORDER_8580 = order_8580 - order ; the 8580s' part of the list
 
 ; each profile's filter class: 0 light, 1 mid, 2 dark (docs/config-protocol.md, Profiles:
 ; the low-pass's brightness in the full model, firmware/tools/profileclass.py; the 8580s
@@ -1562,6 +1579,7 @@ line          .byte 0           ; draw_list: the window row
 shown_row     .byte 0           ; draw_list: the list row on it
 shown         .byte 0           ; draw_list: its profile
 row_count     .byte 0           ; the list's rows
+row_end       .byte 0           ; make_rows: the end of the model's part of `order`
 rows          .fill NAMES       ; the list's profiles, in order
 item          .byte 0           ; show_item: the item asked for
 digits        .fill 3           ; print_dec's digits

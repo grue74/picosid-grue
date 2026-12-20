@@ -167,8 +167,9 @@ the 8580s differ little and are classed against each other (dark < 1100 Hz, ligh
 1280 Hz). picoconf shows the class after each name. A new profile gets its class from the
 same script.
 
-picoconf lists the profiles in its own order, not by number: per model (the 6581s, then the
-8580s), the averages first, then the single chips, each part from light to dark. The same
+picoconf lists the profiles in its own order, not by number, and only the board's model's
+(M switches the model): the averages first, then the single chips, each part from light to
+dark. The same
 script prints that order (its last line); it's the `order` table in `picoconf.asm`. The
 numbers stay as below.
 
