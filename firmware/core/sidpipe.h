@@ -21,8 +21,18 @@
 #include "pvoice.h"
 #include "sidregs.h"
 
+#ifdef PV_TIMING
+extern "C" uint32_t pv_t_pre, pv_t_wave, pv_t_env;
+#define SP_NOW() (*(volatile uint32_t *)0xE0001004u)
+#endif
+
 namespace picosid
 {
+#ifdef PV_TIMING
+/// board timing (development): CPU cycles in the pipeline's parts (from the DWT counter)
+inline uint32_t sp_t_clock3, sp_t_after3, sp_t_one, sp_t_write, sp_t_frame;
+inline uint32_t sp_n_clock3, sp_n_one, sp_n_write, sp_n_frame;
+#endif
 
 /// the bus word's bits (the PD-SID's GPIOs)
 constexpr uint32_t BUS_CS = 1u << 13;
@@ -122,12 +132,25 @@ struct VoicePipe
         return static_cast<int32_t>(x + (x >= 0.f ? 0.5f : -0.5f));
     }
 
+    /// a frame to the sink
+    inline void emit(const int32_t v[3], const uint8_t env[3])
+    {
+#ifdef PV_TIMING
+        const uint32_t tf = SP_NOW();
+        sink->frame(v, env);
+        sp_t_frame += SP_NOW() - tf;
+        sp_n_frame++;
+#else
+        sink->frame(v, env);
+#endif
+    }
+
     inline void counted(int n, const uint8_t env[3])
     {
         fcount += n;
         if (fcount == frameLen)
         {
-            sink->frame(acc, env);
+            emit(acc, env);
             acc[0] = acc[1] = acc[2] = 0;
             fcount = 0;
         }
@@ -135,6 +158,9 @@ struct VoicePipe
 
     void clockOne()
     {
+#ifdef PV_TIMING
+        const uint32_t t0 = SP_NOW();
+#endif
         uint16_t w[3];
         uint8_t e[3];
         pv_clock(&pv, w, e);
@@ -144,35 +170,57 @@ struct VoicePipe
         for (int i = 0; i < 3; i++)
             acc[i] += value(w[i], e[i]);
         counted(1, e);
+#ifdef PV_TIMING
+        sp_t_one += SP_NOW() - t0;
+        sp_n_one++;
+#endif
     }
 
     void clock3()
     {
         uint16_t w[3][3];
         uint8_t e[3][3];
+#ifdef PV_TIMING
+        const uint32_t t0 = SP_NOW();
+#endif
 #ifdef SIDPIPE_COUNT
         fastParts += pv_clock3(&pv, w, e);
         cycles3 += 3;
 #else
         pv_clock3(&pv, w, e);
 #endif
+#ifdef PV_TIMING
+        const uint32_t t1 = SP_NOW();
+        sp_t_clock3 += t1 - t0;
+        sp_n_clock3++;
+#endif
         // a batch may cross a frame's end: each cycle counts on its own (frames stay on
-        // absolute cycles, batches start from the last write)
-        if (fcount + 3 <= frameLen)
+        // absolute cycles, batches start from the last write). The sums in locals: only
+        // the frame's copy escapes to the sink, so they stay in registers across the call
+        // (frameLen 4: half the batches cross, and each count went through memory).
+        int32_t a0 = acc[0], a1 = acc[1], a2 = acc[2];
+        int fc = fcount;
+        const int fl = frameLen;
+        for (int k = 0; k < 3; k++)
         {
-            for (int i = 0; i < 3; i++)
-                acc[i] += value(w[0][i], e[0][i]) + value(w[1][i], e[1][i]) + value(w[2][i], e[2][i]);
-            counted(3, e[2]);
-        }
-        else
-        {
-            for (int k = 0; k < 3; k++)
+            a0 += value(w[k][0], e[k][0]);
+            a1 += value(w[k][1], e[k][1]);
+            a2 += value(w[k][2], e[k][2]);
+            if (__builtin_expect(++fc == fl, 0))
             {
-                for (int i = 0; i < 3; i++)
-                    acc[i] += value(w[k][i], e[k][i]);
-                counted(1, e[k]);
+                const int32_t t[3] = {a0, a1, a2};
+                emit(t, e[k]);
+                a0 = a1 = a2 = 0;
+                fc = 0;
             }
         }
+        acc[0] = a0;
+        acc[1] = a1;
+        acc[2] = a2;
+        fcount = fc;
+#ifdef PV_TIMING
+        sp_t_after3 += SP_NOW() - t1;
+#endif
     }
 
     void clockPending()
@@ -198,6 +246,9 @@ struct VoicePipe
         if (!(w & BUS_CS) && !(w & BUS_RW))
         {
             clockPending();
+#ifdef PV_TIMING
+            const uint32_t tw = SP_NOW();
+#endif
             const int reg = (w >> BUS_ADDR_SHIFT) & 31;
             const uint8_t value = static_cast<uint8_t>(w);
             pv_write(&pv, reg, value);
@@ -211,6 +262,10 @@ struct VoicePipe
             // whether or not the one who muted it unmutes
             if (reg < 0x1d && muteFlag && *muteFlag)
                 *muteFlag = 0;
+#ifdef PV_TIMING
+            sp_t_write += SP_NOW() - tw;
+            sp_n_write++;
+#endif
         }
         else if (!(w & BUS_CS) && regs)
             regs->read((w >> BUS_ADDR_SHIFT) & 31);     // served already: its effects now

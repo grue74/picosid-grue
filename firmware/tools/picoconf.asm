@@ -1,7 +1,8 @@
 ; picoconf: the picosid configuration tool for the C64 (docs/config-protocol.md).
 ;
 ; Main screen: the board's model and profile (read back with command $08), each model's
-; default profile, the profile list (CRSR up/down; RETURN plays the profile under the
+; default profile, the profile list (per model the averages first, then the single chips,
+; each part from light to dark; CRSR up/down; RETURN plays the profile under the
 ; cursor and makes it the default for its model: 6581 or 8580), M switches the model (to
 ; the other model's default), S saves the settings as the power-on defaults, D goes back
 ; to the defaults, P opens the paddle screen, Q or RUN/STOP quits to BASIC.
@@ -111,7 +112,7 @@ start
         lda #$17
         sta VIC_MEMSET
         jsr read_board
-        lda active
+        jsr active_row
         sta cursor
         lda #0
         sta list_top
@@ -131,7 +132,7 @@ main_loop
         cmp #$53                ; S
         beq _save
         cmp #$44                ; D
-        beq _defaults
+        beq _to_defaults
         cmp #$4d                ; M
         beq _to_model
         cmp #$50                ; P
@@ -145,6 +146,8 @@ _to_paddles
         jmp _paddles
 _to_model
         jmp _model
+_to_defaults
+        jmp _defaults
 _to_quit
         jmp quit
 
@@ -152,7 +155,7 @@ _to_quit
 _down
         ldx cursor
         inx
-        cpx profile_count
+        cpx row_count
         bcs main_loop
         stx cursor
         jmp _moved
@@ -172,8 +175,10 @@ _use
         lda #<msg_building
         ldy #>msg_building
         jsr status
-        lda #CMD_PROFILE
         ldx cursor
+        lda rows,x              ; the row's profile
+        tax
+        lda #CMD_PROFILE
         jsr send_command
         lda #90                 ; 1.5 s
         jsr wait_jiffies
@@ -214,7 +219,7 @@ _defaults
         lda #90
         jsr wait_jiffies        ; the default profile may need a build
         jsr read_board
-        lda active
+        jsr active_row
         sta cursor
         jsr scroll_to_cursor
         jsr draw_main
@@ -251,7 +256,7 @@ _model
         lda #90                 ; 1.5 s
         jsr wait_jiffies
         jsr read_board
-        lda active
+        jsr active_row
         sta cursor
         jsr scroll_to_cursor
         jsr draw_main
@@ -409,6 +414,36 @@ read_board
         sta def6581
         stx def8580
 _done
+        ; fall through: the list's rows
+
+; The list's rows: the profiles in picoconf's order (`order`), those the board has.
+; Out: rows, row_count. Clobbers A, X, Y.
+make_rows
+        ldx #0
+        ldy #0
+-       lda order,x
+        cmp profile_count
+        bcs +
+        sta rows,y
+        iny
++       inx
+        cpx #NAMES
+        bne -
+        sty row_count
+        rts
+
+; The active profile's row (0 if it isn't in the list).
+; Out: A. Clobbers X.
+active_row
+        ldx row_count
+-       dex
+        bmi +
+        lda rows,x
+        cmp active
+        bne -
+        txa
+        rts
++       lda #0
         rts
 
 ; ---------------------------------------------------------------- the main screen
@@ -544,11 +579,14 @@ _line
         lda line
         clc
         adc list_top
-        sta shown
-        cmp profile_count
+        sta shown_row
+        cmp row_count
         bcc +
         jmp _next               ; past the end: an empty row (too far for a branch)
-+       ; '+' for a model's default (column 0), '*' for the active one (column 1)
++       tax
+        lda rows,x
+        sta shown
+        ; '+' for a model's default (column 0), '*' for the active one (column 1)
         cmp def6581
         beq _default
         cmp def8580
@@ -608,7 +646,7 @@ _default
         jsr locate
         jsr row_color
         ; the cursor's row in reverse
-        lda shown
+        lda shown_row
         cmp cursor
         bne _next
         ldy #39
@@ -1375,15 +1413,17 @@ row_hi
 
 ; the profiles, numbered as the protocol's contract (docs/config-protocol.md: 0-24 the
 ; 6581s, 25-35 the 8580s; new ones only appended)
-NAMES = 36
+NAMES = 39
 name_lo
         .byte <p0, <p1, <p2, <p3, <p4, <p5, <p6, <p7, <p8, <p9, <p10, <p11, <p12
         .byte <p13, <p14, <p15, <p16, <p17, <p18, <p19, <p20, <p21, <p22, <p23, <p24
         .byte <p25, <p26, <p27, <p28, <p29, <p30, <p31, <p32, <p33, <p34, <p35
+        .byte <p36, <p37, <p38
 name_hi
         .byte >p0, >p1, >p2, >p3, >p4, >p5, >p6, >p7, >p8, >p9, >p10, >p11, >p12
         .byte >p13, >p14, >p15, >p16, >p17, >p18, >p19, >p20, >p21, >p22, >p23, >p24
         .byte >p25, >p26, >p27, >p28, >p29, >p30, >p31, >p32, >p33, >p34, >p35
+        .byte >p36, >p37, >p38
 p0      .null "6581 average (22 chips)"
 p1      .null "6581 1283 grue"
 p2      .null "6581 2383 grue"
@@ -1420,6 +1460,23 @@ p32     .null "8580R5 3987 Trurl"
 p33     .null "8580R5 4388 Trurl"
 p34     .null "8580R5 2187 Trurl"
 p35     .null "8580R5 3691 Trurl"
+p36     .null "6581 dark avg (3 chips)"
+p37     .null "6581 medium avg (13 chips)"
+p38     .null "6581 light avg (6 chips)"
+
+; the list's order: per model the averages first, then the single chips, each part from
+; light to dark (the low-pass's brightness, firmware/tools/profileclass.py's last line).
+; Hz: 38 1600, 0 591, 37 465, 36 224; 20 2501, 12 2059, 7 1825, 19 1536, 3 1300, 21 976,
+; 1 899, 16 674, 24 602, 11 598, 4 518, 9 505, 15 494, 8 491, 2 452, 10 385, 18 372,
+; 23 360, 13 345, 17 275, 22 263, 6 238, 14 227, 5 205; the 8580s: 25 1221; 35 1380,
+; 31 1332, 34 1293, 32 1255, 30 1252, 27 1193, 26 1193, 33 1169, 28 1163, 29 958.
+order
+        .byte 38, 0, 37, 36                                     ; the 6581 averages
+        .byte 20, 12, 7, 19, 3, 21, 1, 16, 24, 11, 4, 9, 15, 8  ; the 6581s
+        .byte 2, 10, 18, 23, 13, 17, 22, 6, 14, 5
+        .byte 25                                                ; the 8580 average
+        .byte 35, 31, 34, 32, 30, 27, 26, 33, 28, 29            ; the 8580s
+        .cerror * - order != NAMES, "order: one entry per profile"
 
 ; each profile's filter class: 0 light, 1 mid, 2 dark (docs/config-protocol.md, Profiles:
 ; the low-pass's brightness in the full model, firmware/tools/profileclass.py; the 8580s
@@ -1429,6 +1486,7 @@ profile_class
         .byte 2, 1, 0, 2, 2, 1, 1, 2, 2, 0      ; 10-19
         .byte 0, 1, 2, 2, 1                     ; 20-24
         .byte 1, 1, 1, 1, 2, 1, 0, 1, 1, 0, 0   ; 25-35
+        .byte 2, 1, 0                           ; 36-38
 class_lo
         .byte <c0, <c1, <c2
 class_hi
@@ -1498,10 +1556,13 @@ profile_count .byte 0
 active        .byte 0           ; the board's profile
 def6581       .byte 0           ; the 6581's default profile (NO_DEFAULT: unknown)
 def8580       .byte 0           ; the 8580's
-cursor        .byte 0           ; the profile under the cursor
-list_top      .byte 0           ; the first profile in the list window
+cursor        .byte 0           ; the list row under the cursor
+list_top      .byte 0           ; the first list row in the window
 line          .byte 0           ; draw_list: the window row
-shown         .byte 0           ; draw_list: the profile on it
+shown_row     .byte 0           ; draw_list: the list row on it
+shown         .byte 0           ; draw_list: its profile
+row_count     .byte 0           ; the list's rows
+rows          .fill NAMES       ; the list's profiles, in order
 item          .byte 0           ; show_item: the item asked for
 digits        .fill 3           ; print_dec's digits
 key_bit       .byte 0           ; key_down's row bit

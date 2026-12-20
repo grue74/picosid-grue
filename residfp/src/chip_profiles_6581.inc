@@ -663,3 +663,67 @@
       "SidResid6581CurveK3=-61;SidResid6581CurveK4=-172;SidResid6581CurveK5=-229;"
       "SidResid6581CurveK6=226;SidResid6581CurveK7=-373;SidResid6581CurveK8=-1000;"
       "SidResid6581DacSaturation=0" },
+    /* picosid: these three come after the 22-chip average in residfp-grue; here they are
+     * appended (the board's profile numbers 36-38: numbers are never reused or moved,
+     * docs/config-protocol.md). */
+    /* GROUP AVERAGE DARK (19 Dec 2026):
+     * the 3 dark 6581s of the average above (cutoff below 2 kHz at FC 1024, the
+     * grouping of the sidtest VSID page): chips 10, 18, 31.
+     * Settings: the median of these chips' profiles; the cutoff map fitted to their
+     * average cutoff curve (as the 22-chip average), error 0.026 octaves.
+     * Three settings moved off the medians (VoiceRange, OpampGain, WaveOffset;
+     * cutoff map refitted after) because the plain medians gave Wizball #4 a
+     * false undertone (-35.4 dB; the three chips' own profiles -38.7..-41.2).
+     * Undertones: lead notes -46.1 dB, Wizball #4 -37.5 dB. */
+    { "6581 dark average (3 chips)",
+      "SidResid6581FilterCurve=0;SidResid6581FilterRange=713;"
+      "SidResid6581DacRatio=2120;SidResid6581Snake=665;"
+      "SidResid6581OpampGain=842;SidResid6581ResonanceQ=1148;"
+      "SidResid6581WaveOffset=1600;SidResid6581VoiceRange=1616;"
+      "SidResid6581SummerSpread=1729;SidResid6581SummerShift=-1;"
+      "SidResid6581MixerSpread=715;SidResid6581CurveK0=327;"
+      "SidResid6581CurveK1=15;SidResid6581CurveK2=-211;"
+      "SidResid6581CurveK3=-44;SidResid6581CurveK4=-348;"
+      "SidResid6581CurveK5=-624;SidResid6581CurveK6=-718;"
+      "SidResid6581CurveK7=-696;SidResid6581CurveK8=788;"
+      "SidResid6581DacSlope=1895;SidResid6581VthOffset=200;"
+      "SidResid6581DacSaturation=0" },
+    /* GROUP AVERAGE MEDIUM (19 Dec 2026):
+     * the 13 medium 6581s of the average above (2-12 kHz at FC 1024, the grouping
+     * of the sidtest VSID page): chips 2, 4, 9, 11, 13, 19, 21, 24, 25, 26, 30,
+     * 32, 33.
+     * Settings: the median of these chips' profiles; the cutoff map fitted to their
+     * average cutoff curve (as the 22-chip average), error 0.040 octaves.
+     * Undertones: lead notes -49.2 dB, Wizball #4 -39.7 dB. */
+    { "6581 medium average (13 chips)",
+      "SidResid6581FilterCurve=0;SidResid6581FilterRange=630;"
+      "SidResid6581DacRatio=2213;SidResid6581Snake=935;"
+      "SidResid6581OpampGain=892;SidResid6581ResonanceQ=978;"
+      "SidResid6581WaveOffset=1535;SidResid6581VoiceRange=1682;"
+      "SidResid6581SummerSpread=1862;SidResid6581SummerShift=7;"
+      "SidResid6581MixerSpread=702;SidResid6581CurveK0=219;"
+      "SidResid6581CurveK1=265;SidResid6581CurveK2=108;"
+      "SidResid6581CurveK3=-149;SidResid6581CurveK4=-309;"
+      "SidResid6581CurveK5=-378;SidResid6581CurveK6=-423;"
+      "SidResid6581CurveK7=224;SidResid6581CurveK8=-696;"
+      "SidResid6581DacSlope=1713;SidResid6581VthOffset=15;"
+      "SidResid6581DacSaturation=0" },
+    /* GROUP AVERAGE LIGHT (19 Dec 2026):
+     * the 6 light 6581s of the average above (12 kHz or more at FC 1024, the
+     * grouping of the sidtest VSID page): chips 3, 5, 6, 12, 28, 29.
+     * Settings: the median of these chips' profiles; the cutoff map fitted to their
+     * average cutoff curve (as the 22-chip average), error 0.053 octaves.
+     * Undertones: lead notes -50.4 dB, Wizball #4 -40.1 dB. */
+    { "6581 light average (6 chips)",
+      "SidResid6581FilterCurve=0;SidResid6581FilterRange=676;"
+      "SidResid6581DacRatio=2238;SidResid6581Snake=1167;"
+      "SidResid6581OpampGain=912;SidResid6581ResonanceQ=1050;"
+      "SidResid6581WaveOffset=1176;SidResid6581VoiceRange=1403;"
+      "SidResid6581SummerSpread=1388;SidResid6581SummerShift=3;"
+      "SidResid6581MixerSpread=622;SidResid6581CurveK0=428;"
+      "SidResid6581CurveK1=238;SidResid6581CurveK2=10;"
+      "SidResid6581CurveK3=-206;SidResid6581CurveK4=-390;"
+      "SidResid6581CurveK5=-420;SidResid6581CurveK6=-534;"
+      "SidResid6581CurveK7=-84;SidResid6581CurveK8=996;"
+      "SidResid6581DacSlope=1700;SidResid6581VthOffset=-210;"
+      "SidResid6581DacSaturation=0" },

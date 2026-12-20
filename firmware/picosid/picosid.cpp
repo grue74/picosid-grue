@@ -228,11 +228,22 @@ void textOut(const char* buf, int len)
     if (len <= 0)
         return;
     if (textBlocking)
+    {
+        // a dump takes longer than the watchdog's 2 s: fed meanwhile while core 0 lives
+        // (a 'd' restarted the board mid-dump)
+        uint32_t lastBeat = core0Beat;
         while (textFree() < uint32_t(len) && tud_cdc_connected())
         {
             tud_task();
             textPump();
+#if PICOSID_BOOTSEL_FALLBACK
+            const uint32_t beat = core0Beat;
+            if (beat != lastBeat)
+                watchdog_update();
+            lastBeat = beat;
+#endif
         }
+    }
     if (textDropped != 0 && !textDropping && textFree() >= uint32_t(len) + 48)
     {
         char note[48];
@@ -1383,6 +1394,12 @@ void selfTest()
     core0.regs = nullptr;               // the C64 keeps reading the file it had
     core0.reset();
     ringWaitCycles = 0;
+#ifdef PV_TIMING
+    pv_t_pre = pv_t_wave = pv_t_env = 0;
+    picosid::sp_t_clock3 = picosid::sp_t_after3 = picosid::sp_t_one = picosid::sp_t_write = 0;
+    picosid::sp_n_clock3 = picosid::sp_n_one = picosid::sp_n_write = 0;
+    picosid::sp_t_frame = picosid::sp_n_frame = 0;
+#endif
     const uint32_t t0 = now();
     // packed, as the PIO sends them: the same decoding as on the bus
     picosid::feedDumpPacked(core0, picosid::benchDump, picosid::benchDumpCount);
@@ -2251,6 +2268,22 @@ void core1Main()
                        testCycles / secs, 100.0 * 985248.0 / (testCycles / secs),
                        double(testCpuCycles - testWaitCycles) / double(testCycles),
                        clock_get_hz(clk_sys) / 985248.0);
+#ifdef PV_TIMING
+                {
+                    const double c = double(testCycles);
+                    printf("# timing per SID cycle: pv_clock3 %.1f (setup %.1f, oscillators %.1f, "
+                           "envelopes %.1f), after it %.1f; single cycles %.1f (%lu of them, %.0f "
+                           "each); writes %.1f (%lu, %.0f each); ring waits %.1f; frames %.1f (%.0f each)\n",
+                           picosid::sp_t_clock3 / c, pv_t_pre / c, pv_t_wave / c, pv_t_env / c,
+                           picosid::sp_t_after3 / c, picosid::sp_t_one / c,
+                           (unsigned long)picosid::sp_n_one,
+                           picosid::sp_n_one ? double(picosid::sp_t_one) / picosid::sp_n_one : 0.,
+                           picosid::sp_t_write / c, (unsigned long)picosid::sp_n_write,
+                           picosid::sp_n_write ? double(picosid::sp_t_write) / picosid::sp_n_write : 0.,
+                           testWaitCycles / c, picosid::sp_t_frame / c,
+                           picosid::sp_n_frame ? double(picosid::sp_t_frame) / picosid::sp_n_frame : 0.);
+                }
+#endif
                 break;
             }
             }
@@ -2823,8 +2856,16 @@ int main()
         if (std::strcmp(pf_profile_name(i), pfParamsProfile) == 0)
             referenceProfile = i;
     cfg.defaultProfile = 0;
-    // the 8580s follow the 6581s
-    cfg.first8580 = pf_profile6581_count();
+    // the 8580s follow the first 6581s; 6581s added later come after them (the numbers
+    // never move: docs/config-protocol.md)
+    cfg.first8580 = cfg.profileCount;
+    for (int i = 0; i < cfg.profileCount; i++)
+        if (pf_profile_is8580(i))
+        {
+            cfg.first8580 = i;
+            break;
+        }
+    cfg.end8580 = cfg.first8580 + pf_profile8580_count();
     cfg.default8580 = static_cast<uint8_t>(cfg.first8580 < cfg.profileCount ? cfg.first8580 : 0);
     if (sl_load(&settingsFlash, &cfg.s))
         sc_settle(&cfg);                // older records: the model from their profile

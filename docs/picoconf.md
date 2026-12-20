@@ -38,15 +38,17 @@ S: save D: defaults P: paddles Q: quit
   for the 6581 and one for the 8580, and plays the current model's (as SID replacements
   usually do: a 6581/8580 switch, a setting for each). Older picosid firmware has no
   defaults: then the line isn't shown.
-- **The list** has every profile. `*` and yellow mark the active one, `+` the two
-  defaults. After each name is its filter class:
+- **The list** has every profile: the 6581s, then the 8580s. Each model's averages come
+  first, then the single chips, each part from light to dark. The number before a name is
+  the profile's number (the one to use from BASIC). `*` and yellow mark the
+  active one, `+` the two defaults. After each name is its filter class:
   - **dark:** a muffled low-pass, like many late 6581s (R4AR).
   - **mid:** in between.
   - **light:** a bright, open filter.
 
   The class is measured from the filter: noise through the low-pass at a few cutoff
   settings. The 6581s differ a lot. The 8580s differ little, so they're classed against
-  each other. Profiles 0-24 are 6581s and 25-35 are 8580s. The name gives the chip's
+  each other. Profiles 0-24 and 36-38 are 6581s, 25-35 are 8580s. The name gives the chip's
   revision and date code (e.g. 3488 = week 34 of 1988) and who recorded it.
 
 ## The keys

@@ -13,6 +13,7 @@
  * Copyright 2026 Jarkko Lehti. GPL v2 or later.
  */
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -24,6 +25,10 @@
 #include "sidcore.h"
 #include "pvoice.h"
 #include "dumpfile.h"
+
+#ifdef PV_PROFILE
+extern "C" uint64_t pv_prof[3][4];
+#endif
 
 namespace
 {
@@ -53,6 +58,87 @@ struct Checker
     uint64_t reasons[14] = {};
     uint64_t general[3] = {};       ///< batches per voice outside waveFast3's plain loop
 
+#ifdef PV_PROFILE
+    /// per 20 ms window (-b with PV_PROFILE): single cycles, batches, writes, and per voice
+    /// the batches whose oscillator / envelope took the exact code (pv_prof's deltas)
+    struct Window
+    {
+        uint64_t start, singles, batches, writes;
+        uint64_t prof[3][4];
+    };
+    static constexpr uint64_t WINDOW = 19705;
+    std::vector<Window> windows;
+    Window cur{};
+    uint64_t profAt[3][4] = {};
+    uint64_t singles = 0;
+
+    void windowCheck()
+    {
+        if (cycle - cur.start < WINDOW)
+            return;
+        for (int i = 0; i < 3; i++)
+            for (int k = 0; k < 4; k++)
+            {
+                cur.prof[i][k] = pv_prof[i][k] - profAt[i][k];
+                profAt[i][k] = pv_prof[i][k];
+            }
+        windows.push_back(cur);
+        cur = Window{};
+        cur.start = cycle;
+    }
+
+    /// a rough CPU cost per window from the board's per-part numbers (docs/next-steps.md):
+    /// pv_clock 368 per cycle, the fast path ~166 per cycle, an exact oscillator part ~+165
+    /// per batch and an exact envelope part ~+140 over their fast ones, a write ~150
+    static double cost(const Window& w)
+    {
+        double c = w.singles * 368.0 + w.batches * 3 * 166.0 + w.writes * 150.0;
+        for (int i = 0; i < 3; i++)
+            c += w.prof[i][0] * 165.0 + w.prof[i][1] * 140.0 + w.prof[i][3] * 80.0;
+        return c / (w.singles + 3.0 * w.batches);     // per SID cycle
+    }
+
+    void printWindows() const
+    {
+        uint64_t tot[3][4] = {}, sing = 0, bat = 0;
+        for (const Window& w : windows)
+        {
+            sing += w.singles;
+            bat += w.batches;
+            for (int i = 0; i < 3; i++)
+                for (int k = 0; k < 4; k++)
+                    tot[i][k] += w.prof[i][k];
+        }
+        std::printf("  single cycles %.2f%%; exact batches per voice (osc / env / env frozen / osc shift):",
+                    100.0 * sing / (sing + 3.0 * bat));
+        for (int i = 0; i < 3; i++)
+            std::printf(" v%d %.1f/%.1f/%.1f/%.1f%%", i + 1, 100.0 * tot[i][0] / bat,
+                        100.0 * tot[i][1] / bat, 100.0 * tot[i][2] / bat, 100.0 * tot[i][3] / bat);
+        std::printf("\n");
+        std::vector<Window> sorted = windows;
+        std::sort(sorted.begin(), sorted.end(),
+                  [](const Window& a, const Window& b) { return cost(a) > cost(b); });
+        double avg = 0;
+        for (const Window& w : windows)
+            avg += cost(w);
+        avg /= windows.empty() ? 1 : windows.size();
+        std::printf("  est. CPU cycles per SID cycle: average %.0f; worst 20 ms windows:\n", avg);
+        for (size_t j = 0; j < sorted.size() && j < 8; j++)
+        {
+            const Window& w = sorted[j];
+            const double n = w.singles + 3.0 * w.batches;
+            std::printf("   %6.2f s: %.0f  writes %llu, singles %.1f%%, exact osc %.0f/%.0f/%.0f%% env %.0f/%.0f/%.0f%%\n",
+                        w.start / 985248.0, cost(w), (unsigned long long)w.writes,
+                        100.0 * w.singles / n, 300.0 * w.prof[0][0] / n, 300.0 * w.prof[1][0] / n,
+                        300.0 * w.prof[2][0] / n, 300.0 * w.prof[0][1] / n,
+                        300.0 * w.prof[1][1] / n, 300.0 * w.prof[2][1] / n);
+        }
+    }
+#define WINDOW_COUNT(field) (cur.field++, windowCheck())
+#else
+#define WINDOW_COUNT(field) ((void)0)
+#endif
+
 
     void printReasons() const
     {
@@ -73,7 +159,9 @@ struct Checker
         uint16_t w[3];
         uint8_t pe[3];
         pv_clock(&pv, w, pe);
-        return compare(w, pe, true);
+        const bool ok = compare(w, pe, true);
+        WINDOW_COUNT(singles);
+        return ok;
     }
 
     /// three cycles with pv_clock3: the outputs every cycle, the state after the third
@@ -98,6 +186,7 @@ struct Checker
         for (int k = 0; k < 3; k++)
             if (!compare(w[k], pe[k], k == 2))
                 return false;
+        WINDOW_COUNT(batches);
         return true;
     }
 
@@ -152,6 +241,9 @@ struct Checker
         core->write(reg, value);
         pv_write(&pv, reg, value);
         writes++;
+#ifdef PV_PROFILE
+        cur.writes++;
+#endif
     }
 };
 
@@ -260,6 +352,10 @@ int main(int argc, char** argv)
             std::printf("\n");
             if (batch)
                 c.printReasons();
+#ifdef PV_PROFILE
+            if (batch)
+                c.printWindows();
+#endif
             if (!ok)
                 return 1;
         }

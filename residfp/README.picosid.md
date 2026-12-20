@@ -17,3 +17,6 @@ GPL v2 or later, as the original: see `COPYING` and `AUTHORS`.
   threads, and without the tables only residfp's own filter uses. This is for building a
   chip profile on the board. Without the define, everything is as before: pfexport's
   output is byte-identical.
+- `src/chip_profiles_6581.inc` (2026-12-19): residfp-grue's dark, medium and light 6581
+  averages (from its commit 1cd2379) appended at the end, after the copy's own 6581s, so
+  that no profile number moves (picosid's profiles 36-38).

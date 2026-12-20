@@ -50,7 +50,14 @@ option(PICOSID_LEAN "The players' build: no self-test, no PC reference profile" 
 if (PICOSID_LEAN)
     set(PICOSID_GEN_SOURCES)
 else()
-    set(PICOSID_GEN_SOURCES ${GEN}/pfparams.c ${GEN}/benchdump.cpp)
+    # PICOSID_BENCH_DUMP: another dump for the self-test ('t'), a benchdump.cpp in pfexport's
+    # format: for timing core 0 on a tune (the hashes then DIFFER; the speed line counts)
+    set(PICOSID_BENCH_DUMP "" CACHE FILEPATH "The self-test's dump (default: gen/benchdump.cpp)")
+    if (PICOSID_BENCH_DUMP)
+        set(PICOSID_GEN_SOURCES ${GEN}/pfparams.c ${PICOSID_BENCH_DUMP})
+    else()
+        set(PICOSID_GEN_SOURCES ${GEN}/pfparams.c ${GEN}/benchdump.cpp)
+    endif()
 endif()
 # The firmware update's worker and its inflater (core/fwupdate.h): core 1 runs them only in
 # update mode, between flash operations, so they stay in flash (ld/section_copy_to_ram_rodata.incl)
@@ -65,6 +72,11 @@ target_include_directories(picosid PRIVATE ${CMAKE_CURRENT_LIST_DIR})
 target_link_libraries(picosid fwupdate pfbuild sidcore pico_stdlib pico_multicore hardware_pio hardware_pwm hardware_dma
     hardware_clocks hardware_vreg hardware_watchdog hardware_flash hardware_adc)
 target_compile_options(picosid PRIVATE -O2 -fno-math-errno)
+# development: extra defines for the firmware's own sources (e.g. "PV_SHIFT3=0", A/B timing)
+set(PICOSID_EXTRA_DEFS "" CACHE STRING "Extra compile definitions (development)")
+if (PICOSID_EXTRA_DEFS)
+    target_compile_definitions(picosid PRIVATE ${PICOSID_EXTRA_DEFS})
+endif()
 # no default core 1 stack in scratch X (the filter's code is there; ours is in main RAM)
 target_compile_definitions(picosid PRIVATE PICO_CORE1_STACK_SIZE=0)
 # USB is core 1's: the SDK's background task runs from a timer interrupt on core 0, whose

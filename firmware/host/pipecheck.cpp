@@ -239,6 +239,7 @@ int lossyCheck(int argc, char** argv, rc_matrix_t waves, rc_matrix_t pulldowns)
         p2.init(&ls, pfOscDAC, pfEnvDAC, (*waves)[0], (*pulldowns)[0], params->rateDiv);
         p2.reset();
         picosid::feedDumpPacked(p2, w.data(), w.size());
+        ls.publish();                   // the last frames (published in groups)
         ls.consume(UINT32_MAX);
         ls.resync();                    // as the next frame would (the run ended dirty)
         ls.consume(UINT32_MAX);

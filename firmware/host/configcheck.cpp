@@ -327,6 +327,28 @@ void models()
     c.s.modelProfile[1] = 200;
     sc_settle(&c);
     check(c.s.modelProfile[0] == 13 && c.s.modelProfile[1] == 25 && c.s.profile == 25, "settle a bad record");
+    // 6581s appended after the 8580s (36-38): 6581s, and the 8580s stay 8580s
+    {
+        sidconfig a;
+        sc_init(&a, 39);
+        a.first8580 = 25;
+        a.end8580 = 36;
+        a.defaultProfile = 0;
+        a.default8580 = 25;
+        sc_reset(&a);
+        check(send(a, SC_CMD_PROFILE, 37) == SC_EV_PROFILE && a.s.model == 0 && a.s.modelProfile[0] == 37 &&
+              a.s.modelProfile[1] == 25, "an appended 6581 profile: model 6581");
+        check(send(a, SC_CMD_DEFAULT_8580, 38) == SC_EV_NONE && a.s.modelProfile[1] == 25,
+              "8580 default: not an appended 6581");
+        check(send(a, SC_CMD_DEFAULT_6581, 36) == SC_EV_PROFILE && a.s.modelProfile[0] == 36,
+              "6581 default: an appended 6581");
+        check(send(a, SC_CMD_PROFILE, 30) == SC_EV_PROFILE && a.s.model == 1 && a.s.modelProfile[0] == 36,
+              "an 8580 still an 8580");
+        a.s.model = SC_MODEL_UNSET;
+        a.s.profile = 38;
+        sc_settle(&a);
+        check(a.s.model == 0 && a.s.profile == 38, "settle: an appended 6581's model");
+    }
     // the paddle range trim: -10..+10 as a signed byte
     check(send(c, SC_CMD_POT_TRIM, 3) == SC_EV_POT && c.s.potTrim == 3, "trim +3");
     check(send(c, SC_CMD_POT_TRIM, 0xf6) == SC_EV_POT && c.s.potTrim == -10, "trim -10");

@@ -810,7 +810,71 @@ U64 firmware work in a local worktree of 1541ultimate, branch
   the output; the U64 sends it on freeze/unfreeze. **Works** (the user, 2026-12-19).
 - Profile switch mutes the output during the build (0480411): heard as better.
 
-Not yet tried on the board: the autoconfig profiles with the SID player. Not done: U2+ support.
+Not done: U2+ support.
+
+**Autoconfig tried on the U64 (2026-12-19): the board never switched.** SID Player
+Autoconfig enabled, tunes played over REST (`runners:sidplay`), judged from the U64's
+audio stream (a profile build shows as ~0.8 s of silence; Doped Cows plays at ~5000 RMS
+on a 6581 profile, ~2000 on the 8580 average). A manual switch over REST (the Profile
+item) works; after an 8580 and a 6581 tune the board stayed on its profile and the
+Profile item didn't change. Cause, from the code: the autoconfig runs during the player's
+load with the C64 stopped and its I/O possibly banked out, and the picosid device didn't
+force `MODE_ULTIMAX` as ARMSID, SwinSID and FPGASID do in their `SetSidType`, so the
+profile query read RAM (-1: "no answer", board left alone). Fix: `1318d200` on
+`feat/picosid`, I/O forced on for every picosid
+access. Not yet installed or tested.
+- Autoconfig's mixer: `SetMixerAutoSid` gives a socket whose volume is OFF 0x80, centered,
+  so after a SID tune a dry-out socket plays through the mixer too.
+
+## Core 0's load: La Mer fixed (2026-12-19, on the board)
+
+La Mer by LMan (8580; voice 3 plays samples with the test bit, ~32000 writes/s) took core 0
+to 100% (avg 96.1%), with bus lag up to 1000/1024 and audio resyncs during play. Chaos 2000
+and Age We Aceeed were fine (84-92%). The fixes, bench = the self-test's core 0 figure in
+CPU cycles per SID cycle (budget 304), on Gloria (the default dump) and on a La Mer excerpt
+(`PICOSID_BENCH_DUMP`):
+
+| Change | Gloria | La Mer |
+|---|---|---|
+| before | 269.7* | 304.0 |
+| waveShift3: noise shifts on a fast path (a71719d) | 269.7 | 297.3 |
+| frames published in groups of 4, tail cached (2bb22fd) | 266.4 | 294.0 |
+| frame sums in registers (d0ea798) | 259.6 | 286.7 |
+| the ring's frame inline (d0ea798) | 244.5 | 273.1 |
+
+(*with waveShift3; 6581 Gloria: 248.2 -> 226.1.) Live on the C128 (U2+ player, 8580
+profile): La Mer avg 85.9%, max 89.8%, bus lag max 58, no audio resyncs; Chaos 2000
+75-81%; Age We Aceeed 79-82%.
+
+- What `PV_TIMING` showed (Gloria): the oscillators' fast paths ~144 CPU cycles per SID
+  cycle, the envelopes ~31, the sums and frames after each batch ~70 (now much less).
+  DWT reads cost: the timing build runs ~20 slower overall.
+- Tried and measured at ~0: a general per-cycle envelope path, keeping a voice's
+  untouched fast-path run across writes and single cycles.
+- Left (La Mer-specific, measured upper bounds): frozen envelopes ~13 (voice 3 sits at
+  sustain $FF, rate 0: an LFSR match every 9 cycles), single cycles before writes ~7.
+
+## The 6581 group averages (2026-12-19, on both boards)
+
+residfp-grue's three new 6581 profiles (1cd2379: the dark, medium and light groups of the
+22-chip average) are profiles **36-38**, appended after the 8580s (residfp-grue lists them
+after the 22-chip average; our copy appends them so no number moves).
+- Rate sweep at 1/4 (fstress, barbarian): level 0.0 dB, LSD 0.5-0.7 / 0.1-0.2, as the
+  others. pfbuild = pfexport (identical); the board's builds (~1.16 s) = the PC's, all three
+  (dumped on the U64's board). Classes (profileclass.py): dark 224 Hz, mid 465, light 1600.
+- **Bug found by them:** the firmware took every profile from `pf_profile6581_count()` up
+  for an 8580 (right only while there were 25 6581s): 36 played as "model 8580" and the
+  8580 average counted as a 6581 default. sidconfig now has the 8580 range
+  (`first8580`..`end8580`); configcheck has the appended case.
+- The `d` dump restarted the board halfway (the console's blocking wait didn't feed the
+  watchdog): fed now while core 0 lives. The USB console also loses bytes in a 200 KB dump,
+  so `pfdump.py` merges several dumps (three were enough).
+- picoconf: names shortened to "6581 ... avg (N chips)" (27 characters fit).
+- U64 menu (`3c54f0c6` on `feat/picosid`): the names; Autoconf 6581 now lists the 6581s
+  alone (0-24, 36-38) by index, so stored values keep their profiles. Built with the
+  autoconfig fix (update.ue2, 2026-12-19 23:43), not yet installed.
+- Wonderland XII Digi part 1 (Swallow) on the U64's board, 8580 average: core 0 98.4% avg
+  on the board's older firmware, 86.1% on today's (bus lag max 21 -> 5, no audio resyncs).
 
 ## D. Later: the FPGA
 

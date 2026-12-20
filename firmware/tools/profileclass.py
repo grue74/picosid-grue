@@ -10,6 +10,9 @@
 # the 8580s are within +-20% of each other (~950-1400 Hz), so they are classed against each
 # other (dark < 1100 <= mid <= 1280 < light).
 #
+# Last, picoconf's list order (its `order` table): per model (the 6581s, then the 8580s),
+# the averages first, then the single chips, each part from light to dark (ties by number).
+#
 # Usage: python profileclass.py <refrender.exe> <work dir>
 #   (the profile list is read from docs/config-protocol.md's Profiles table)
 #
@@ -57,7 +60,7 @@ def profiles(doc):
             break
         m = re.match(r'\|\s*(\d+)\s*\|\s*([^|]+?)\s*\|', line)
         if inside and m:
-            rows.append((int(m.group(1)), m.group(2).replace(' (the default)', '')))
+            rows.append((int(m.group(1)), re.sub(r' \(the (6581 |8580 )?default\)', '', m.group(2))))
     return rows
 
 
@@ -89,6 +92,7 @@ def main():
     os.makedirs(work, exist_ok=True)
     dump = os.path.join(work, 'noise.dump')
     make_dump(dump)
+    found = []
     for num, name in profiles(doc):
         is8580 = name.startswith('8580')
         out = os.path.join(work, 'p%d.wav' % num)
@@ -96,6 +100,8 @@ def main():
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         hz = brightness(out)
         print('%2d %-32s %5.0f Hz  %s' % (num, name, hz, classify(hz, is8580)))
+        found.append((is8580, 'average' not in name, -hz, num))
+    print('picoconf order:', ', '.join(str(f[3]) for f in sorted(found)))
 
 
 if __name__ == '__main__':

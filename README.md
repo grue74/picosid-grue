@@ -3,8 +3,8 @@
 A port of [residfp-grue](https://github.com/grue74/residfp-grue) to the **PD-SID**
 platform: alternative firmware for the PD-SID, an RP2354-based SID replacement for the
 Commodore 64. It runs a reduced version of residfp-grue's 6581/8580 model on the board
-itself, filter distortion included, with **36 chip profiles**: measured real chips, each a
-filter of its own.
+itself, filter distortion included, with **39 chip profiles**: measured real chips, each a
+filter of its own, and averages of them.
 
 Free software under the GNU GPL v2 or later (see `COPYING`), as residfp is.
 
@@ -14,7 +14,8 @@ Free software under the GNU GPL v2 or later (see `COPYING`), as residfp is.
   sync): they sound identical to residfp.
 - **Filter:** residfp-grue's 6581 filter (with its distortion) and its 8580 filter, in
   fixed point at a quarter of the SID clock, built on the board from the chosen profile.
-- **Profiles:** 25 6581 and 11 8580 profiles (averages included), each classed light / mid / dark by
+- **Profiles:** 28 6581 and 11 8580 profiles (averages included: all the 6581s, their dark,
+  medium and light groups, and the 8580s), each classed light / mid / dark by
   its filter's brightness. Choose one from the C64 with `picoconf.prg`; the board keeps it
   in flash.
 - **Audio:** PWM on the board's output, paced by the C64's own clock.

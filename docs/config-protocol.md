@@ -167,6 +167,11 @@ the 8580s differ little and are classed against each other (dark < 1100 Hz, ligh
 1280 Hz). picoconf shows the class after each name. A new profile gets its class from the
 same script.
 
+picoconf lists the profiles in its own order, not by number: per model (the 6581s, then the
+8580s), the averages first, then the single chips, each part from light to dark. The same
+script prints that order (its last line); it's the `order` table in `picoconf.asm`. The
+numbers stay as below.
+
 | # | profile | filter |
 |---|---|---|
 | 0 | 6581 average (22 chips) (the 6581 default) | mid |
@@ -205,6 +210,9 @@ same script.
 | 33 | 8580R5 4388 Trurl | mid |
 | 34 | 8580R5 2187 Trurl | light |
 | 35 | 8580R5 3691 Trurl | light |
+| 36 | 6581 dark average (3 chips) | dark |
+| 37 | 6581 medium average (13 chips) | mid |
+| 38 | 6581 light average (6 chips) | light |
 
 ## Identify (on the board since 2026-12-18)
 

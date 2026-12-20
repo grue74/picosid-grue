@@ -12,6 +12,26 @@
 
 #define PV_INLINE static inline __attribute__((always_inline))
 
+#ifndef PV_SHIFT3
+#define PV_SHIFT3 1     /* waveShift3 (0: the exact code, for timing the difference) */
+#endif
+
+#ifdef PV_TIMING
+/* board timing (development): CPU cycles in pv_clock3's parts, from the DWT counter */
+uint32_t pv_t_pre, pv_t_wave, pv_t_env;
+#define PV_NOW() (*(volatile uint32_t *)0xE0001004u)
+#endif
+
+#ifdef PV_PROFILE
+/* host profiling (pvcheck): per voice, pv_clock3 batches whose oscillator took the exact
+ * code, whose envelope did, whose envelope took envFrozen3, and whose oscillator took
+ * waveShift3 */
+uint64_t pv_prof[3][4];
+#define PV_PROF(voice, part) (pv_prof[voice][part]++)
+#else
+#define PV_PROF(voice, part) ((void)0)
+#endif
+
 /* the floating DAC and the test bit's shift register reset (residfp's warm-chip values) */
 #define FLOATING_OUTPUT_TTL_6581R3   54000u
 #define FLOATING_OUTPUT_FADE_6581R3  1400u
@@ -834,6 +854,87 @@ static void waveExact3(pv_voice *v, const uint32_t prevAcc[3], uint32_t accOut[3
     }
 }
 
+/* One oscillator's 3 cycles with a noise shift starting or under way (accumulator bit 19
+ * rising, or shiftPipeline set), when nothing else rare can happen: no test bit, no noise
+ * combined with another waveform (so no writeback: shiftPhase2 with the same waveform
+ * before and after), no floating-DAC fade in these cycles (shiftOk). waveClock and
+ * waveOutput per cycle, the state in registers; the shift register and the noise mask as
+ * the exact code has them. La Mer: high notes on voices 1 and 2 shift every 16-64 cycles,
+ * and each shift sent the voice to waveExact3 for two batches. */
+static int shiftOk(const pv_voice *v)
+{
+    return !v->test && v->waveform <= 8
+        && !(v->waveform == 0 && v->floatingTtl != 0 && v->floatingTtl - 1 < 3);
+}
+
+static void waveShift3(pv_voice *v, const uint32_t prevAcc[3], uint32_t accOut[3],
+                       uint16_t w[3][3], int col, int is6581)
+{
+    const uint8_t wf = v->waveform;
+    const uint32_t freq = v->freq;
+    const uint32_t pw = v->pw;
+    uint32_t acc = v->acc;
+    uint32_t pulse = v->pulseOutput;
+    uint32_t out = v->waveOut, osc3 = v->osc3;
+    uint32_t msbRising = v->msbRising;
+    int32_t pipe = v->shiftPipeline;
+    for (int k = 0; k < 3; k++)
+    {
+        /* waveClock, no test bit */
+        const uint32_t old = acc;
+        acc = (acc + freq) & 0xffffff;
+        const uint32_t set = ~old & acc;
+        msbRising = (set >> 23) & 1;
+        if (set & 0x080000)
+            pipe = 2;
+        else if (pipe != 0)
+        {
+            if (--pipe == 1)
+            {
+                v->testOrReset = 0;
+                v->shiftLatch = v->shiftRegister;
+            }
+            else
+                shiftPhase2(v, wf, wf, is6581);     /* the noise mask too */
+        }
+        /* waveOutput: no writeback (waveform <= 8), no fade in these cycles */
+        if (wf != 0)
+        {
+            const uint32_t ix = (acc ^ (~prevAcc[k] & v->ringMsbMask)) >> 12;
+            const uint32_t mask = (v->noPulse | pulse) & v->noNoiseOrNoise;
+            const uint32_t tab = (uint32_t)v->wave[ix];
+            out = tab & mask;
+            if (v->pulldown != NULL)
+                out = (uint32_t)v->pulldown[out];
+            if (!is6581 && (wf & 3))
+            {
+                osc3 = v->triSawPipeline & mask;
+                if (v->pulldown != NULL)
+                    osc3 = (uint32_t)v->pulldown[osc3];
+                v->triSawPipeline = tab;
+            }
+            else
+                osc3 = out;
+            if (v->msbPulldown && (out & 0x800) == 0)
+            {
+                msbRising = 0;
+                acc &= 0x7fffff;
+            }
+        }
+        pulse = ((acc >> 12) >= pw) ? 0xfff : 0x000;
+        w[k][col] = (uint16_t)out;
+        accOut[k] = acc;
+    }
+    if (wf == 0 && v->floatingTtl != 0)
+        v->floatingTtl -= 3;
+    v->acc = acc;
+    v->pulseOutput = pulse;
+    v->waveOut = out;
+    v->osc3 = osc3;
+    v->msbRising = (uint8_t)msbRising;
+    v->shiftPipeline = pipe;
+}
+
 static void envExact3(pv_voice *v, uint8_t e[3][3], int col)
 {
     for (int k = 0; k < 3; k++)
@@ -865,8 +966,15 @@ PV_INLINE int wave3(pv_voice *v, const uint32_t prevAcc[3], uint32_t accOut[3],
             v->waveRun -= 3;
         return 1;
     }
-    waveExact3(v, prevAcc, accOut, w, col, is6581);
     v->waveRun = 0;
+    if (PV_SHIFT3 && shiftOk(v))
+    {
+        waveShift3(v, prevAcc, accOut, w, col, is6581);
+        PV_PROF(col, 2 + 1);
+        return 1;
+    }
+    waveExact3(v, prevAcc, accOut, w, col, is6581);
+    PV_PROF(col, 0);
     return 0;
 }
 
@@ -934,10 +1042,12 @@ PV_INLINE int env3(pv_voice *v, uint8_t e[3][3], int col)
     {
         envFrozen3(v, e, col);
         v->envRun = 0;
+        PV_PROF(col, 2);
         return 1;
     }
     envExact3(v, e, col);
     v->envRun = 0;
+    PV_PROF(col, 1);
     return 0;
 }
 
@@ -946,6 +1056,9 @@ PV_INLINE int env3(pv_voice *v, uint8_t e[3][3], int col)
 PV_INLINE int clock3Model(pv_sid *s, uint16_t w[3][3], uint8_t e[3][3], const int is6581)
 {
     pv_voice *const v = s->v;
+#ifdef PV_TIMING
+    const uint32_t t0 = PV_NOW();
+#endif
     /* voice 0's ring modulation reads voice 2's accumulator before voice 2's output in the
      * same cycle: predictable unless voice 2's output pulls its MSB down (a combined saw;
      * for the plain sawtooth the pulldown changes nothing) */
@@ -970,12 +1083,24 @@ PV_INLINE int clock3Model(pv_sid *s, uint16_t w[3][3], uint8_t e[3][3], const in
     }
     else
         acc2[0] = acc2[1] = acc2[2] = 0;    /* not read: the mask is 0 */
+#ifdef PV_TIMING
+    const uint32_t t1 = PV_NOW();
+#endif
     int fast = wave3(&v[0], acc2, acc0, w, 0, is6581);
     fast += wave3(&v[1], acc0, acc1, w, 1, is6581);
     fast += wave3(&v[2], acc1, unused, w, 2, is6581);
+#ifdef PV_TIMING
+    const uint32_t t2 = PV_NOW();
+#endif
     fast += env3(&v[0], e, 0);
     fast += env3(&v[1], e, 1);
     fast += env3(&v[2], e, 2);
+#ifdef PV_TIMING
+    const uint32_t t3 = PV_NOW();
+    pv_t_pre += t1 - t0;
+    pv_t_wave += t2 - t1;
+    pv_t_env += t3 - t2;
+#endif
     s->nextVoiceSync -= 3;
     return fast;                    /* 0-6: how many of the six parts took the fast path */
 }

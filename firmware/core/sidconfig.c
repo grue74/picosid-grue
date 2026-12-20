@@ -72,13 +72,14 @@ void sc_init(sidconfig *c, int profileCount)
     c->showItem = 0;
     c->profileCount = profileCount;
     c->first8580 = profileCount;
+    c->end8580 = profileCount;
     c->defaultProfile = 0;
     c->default8580 = 0;
 }
 
 static int is8580(const sidconfig *c, int profile)
 {
-    return profile >= c->first8580;
+    return profile >= c->first8580 && profile < c->end8580;
 }
 
 /* a profile of the model's chip, in range */

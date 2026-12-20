@@ -120,7 +120,8 @@ typedef struct sidconfig
     uint8_t potRaw;                 /* the raw readout is on */
     uint8_t showItem;               /* the item command $08 asked for */
     int profileCount;               /* profiles the firmware has */
-    int first8580;                  /* profiles from here on are 8580s (sc_init: none) */
+    int first8580;                  /* the 8580s: first8580 to end8580 - 1 (sc_init: none); */
+    int end8580;                    /* 6581s appended later come after them */
     uint8_t defaultProfile;         /* the 6581 default command $7F sets (sc_init: 0) */
     uint8_t default8580;            /* and the 8580's (sc_init: first8580, if any) */
 } sidconfig;
