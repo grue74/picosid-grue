@@ -6,9 +6,6 @@ Commodore 64. It runs a reduced version of residfp-grue's 6581/8580 model on the
 itself, filter distortion included, with **36 chip profiles**: measured real chips, each a
 filter of its own.
 
-**No paddle support:** the POT X/Y registers ($D419/$D41A) don't read paddles or a 1351
-mouse. Use the original firmware for those.
-
 Free software under the GNU GPL v2 or later (see `COPYING`), as residfp is.
 
 ## What it does
