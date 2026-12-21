@@ -5,6 +5,11 @@
  *   pvcheck fuzz <cycles> [seed]        random register writes at random times
  *   pvcheck -b ...                      the same in batches of 3 cycles (pv_clock3)
  *   pvcheck -8 ...                      the 8580 (first, before -b)
+ *   pvcheck -b -a dump ...              the overload rule on (pv_sid.approx), with the
+ *                                       board's timing under it (batches only, writes up to
+ *                                       2 cycles early): the envelope counters against
+ *                                       residfp's (the largest and mean difference) only;
+ *                                       PVA_EXACT=1: the board's write timing alone
  *
  * Compared every cycle, for all three voices: the accumulator, the OSC and ENV read
  * values, the envelope counter, and the voice output (Q15, from the waveform output with
@@ -28,12 +33,14 @@
 
 #ifdef PV_PROFILE
 extern "C" uint64_t pv_prof[3][4];
+extern "C" uint64_t pv_prof_fall;
 #endif
 
 namespace
 {
 
 bool model8580 = false;
+bool approxMode = false;            ///< -a: pv_sid.approx on; the envelopes measured, not compared
 
 struct Checker
 {
@@ -52,7 +59,11 @@ struct Checker
         pulldowns = reSIDfp::WaveformCalculator::buildPulldownTable(
             model8580 ? reSIDfp::CSG8580 : reSIDfp::MOS6581, reSIDfp::AVERAGE);
         pv_init(&pv, model8580 ? 0 : 1, (*waves)[0], (*pulldowns)[0]);
+        pv.approx = approxMode && !getenv("PVA_EXACT");
     }
+
+    uint64_t envDiffSum = 0, envDiffCycles = 0, envSamples = 0;
+    int envDiffMax = 0;
 
     uint64_t fastBatches = 0, batches = 0;
     uint64_t reasons[14] = {};
@@ -63,13 +74,14 @@ struct Checker
     /// the batches whose oscillator / envelope took the exact code (pv_prof's deltas)
     struct Window
     {
-        uint64_t start, singles, batches, writes;
+        uint64_t start, singles, batches, writes, fallbacks;
         uint64_t prof[3][4];
     };
     static constexpr uint64_t WINDOW = 19705;
     std::vector<Window> windows;
     Window cur{};
     uint64_t profAt[3][4] = {};
+    uint64_t fallAt = 0;
     uint64_t singles = 0;
 
     void windowCheck()
@@ -82,6 +94,8 @@ struct Checker
                 cur.prof[i][k] = pv_prof[i][k] - profAt[i][k];
                 profAt[i][k] = pv_prof[i][k];
             }
+        cur.fallbacks = pv_prof_fall - fallAt;
+        fallAt = pv_prof_fall;
         windows.push_back(cur);
         cur = Window{};
         cur.start = cycle;
@@ -96,6 +110,26 @@ struct Checker
         for (int i = 0; i < 3; i++)
             c += w.prof[i][0] * 165.0 + w.prof[i][1] * 140.0 + w.prof[i][3] * 80.0;
         return c / (w.singles + 3.0 * w.batches);     // per SID cycle
+    }
+
+    /// every 20 ms window's counts, one line each, for hvscscan.py's own cost model:
+    /// singles batches fallbacks writes, then per voice the 4 pv_prof counts
+    void writeWindows(const char* path) const
+    {
+        FILE* f = std::fopen(path, "w");
+        if (f == NULL)
+            return;
+        for (const Window& w : windows)
+        {
+            std::fprintf(f, "%llu %llu %llu %llu", (unsigned long long)w.singles,
+                         (unsigned long long)w.batches, (unsigned long long)w.fallbacks,
+                         (unsigned long long)w.writes);
+            for (int i = 0; i < 3; i++)
+                for (int k = 0; k < 4; k++)
+                    std::fprintf(f, " %llu", (unsigned long long)w.prof[i][k]);
+            std::fprintf(f, "\n");
+        }
+        std::fclose(f);
     }
 
     void printWindows() const
@@ -223,9 +257,46 @@ struct Checker
         return true;
     }
 
+    /// -a: as the board under the overload rule (sidpipe.h): batches of 3 only, a write
+    /// applied before the 0-2 cycles still pending; residfp clocked cycle by cycle at the
+    /// writes' own times, its envelope counters queued until the batch that has them
+    uint8_t refEnv[3][3];
+    int pendingA = 0;
+
+    void runApprox(uint32_t n)
+    {
+        for (; n > 0; n--)
+        {
+            int32_t v[3];
+            core->clockVoices(v, refEnv[pendingA]);
+            cycle++;
+            if (++pendingA < 3)
+                continue;
+            pendingA = 0;
+            uint16_t w[3][3];
+            uint8_t pe[3][3];
+            pv_clock3(&pv, w, pe);
+            batches++;
+            for (int k = 0; k < 3; k++)
+                for (int i = 0; i < 3; i++)
+                {
+                    const int d = std::abs(int(refEnv[k][i]) - int(pe[k][i]));
+                    envDiffSum += d;
+                    envDiffCycles += d != 0;
+                    envSamples++;
+                    envDiffMax = std::max(envDiffMax, d);
+                }
+        }
+    }
+
     /// n cycles: in batches of 3 (pv_clock3) while 3 are left, if batch
     bool run(uint32_t n, bool batch)
     {
+        if (approxMode)
+        {
+            runApprox(n);
+            return true;
+        }
         if (batch)
             for (; n >= 3; n -= 3)
                 if (!step3())
@@ -236,8 +307,34 @@ struct Checker
         return true;
     }
 
+    uint64_t singlesA = 0;
+
+    /// -a: the 0-2 pending cycles one at a time (pv_clock), as the board before an envelope
+    /// register write
+    void flushApprox()
+    {
+        for (int k = 0; k < pendingA; k++)
+        {
+            uint16_t w[3];
+            uint8_t pe[3];
+            pv_clock(&pv, w, pe);
+            singlesA++;
+            for (int i = 0; i < 3; i++)
+            {
+                const int d = std::abs(int(refEnv[k][i]) - int(pe[i]));
+                envDiffSum += d;
+                envDiffCycles += d != 0;
+                envSamples++;
+                envDiffMax = std::max(envDiffMax, d);
+            }
+        }
+        pendingA = 0;
+    }
+
     void write(int reg, uint8_t value)
     {
+        if (approxMode && reg < 0x15 && reg % 7 >= 4)
+            flushApprox();
         core->write(reg, value);
         pv_write(&pv, reg, value);
         writes++;
@@ -324,6 +421,12 @@ int main(int argc, char** argv)
         argv++;
         argc--;
     }
+    if (argc > 1 && std::strcmp(argv[1], "-a") == 0)
+    {
+        approxMode = true;
+        argv++;
+        argc--;
+    }
     if (argc >= 3 && std::strcmp(argv[1], "dump") == 0)
     {
         for (int a = 2; a < argc; a++)
@@ -350,11 +453,21 @@ int main(int argc, char** argv)
                 std::printf(" (%.1f%% of the voice parts on the fast path)",
                             100.0 * c.fastBatches / (6.0 * (c.batches ? c.batches : 1)));
             std::printf("\n");
+            if (approxMode)
+                std::printf("  overload rule: %.2f%% single cycles; envelope counter off in %.2f%% of voice cycles, "
+                            "by %.3f on average, %d at most\n",
+                            100.0 * c.singlesA / double(c.cycle ? c.cycle : 1),
+                            100.0 * c.envDiffCycles / double(c.envSamples ? c.envSamples : 1),
+                            c.envDiffSum / double(c.envSamples ? c.envSamples : 1), c.envDiffMax);
             if (batch)
                 c.printReasons();
 #ifdef PV_PROFILE
             if (batch)
+            {
                 c.printWindows();
+                if (const char* path = std::getenv("PVCHECK_WINDOWS"))
+                    c.writeWindows(path);
+            }
 #endif
             if (!ok)
                 return 1;
@@ -365,7 +478,8 @@ int main(int argc, char** argv)
     {
         const uint64_t cycles = std::strtoull(argv[2], nullptr, 10);
         if (argc > 3)
-            rng = std::strtoull(argv[3], nullptr, 10) | 1;
+            // mixed, not "| 1": that made each even seed the next odd one
+            rng = (std::strtoull(argv[3], nullptr, 10) + 1) * 0x9e3779b97f4a7c15ull | 1;
         Checker c;
         while (c.cycle < cycles)
         {

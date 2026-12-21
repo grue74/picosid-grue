@@ -796,6 +796,172 @@ profile switch).
     music; reSIDfp (stock and grue) is quiet, the picosid follows it. Which is right: the
     real chip decides (a recording of DigiPiece on the user's R4AR).
 
+- **$D418 players that park the voices at $F9 (2026-12-20): Dooshek's Techno Mix 1/2,
+  Jeroen Tel's Myth, Reiter's tunes, ZZR's Emphatic 4 intro.** Every waveform + test + gate,
+  sustain F: the voices give a fixed DC that the volume scales, so the samples play on an
+  8580 too (the user's 8580 plays them).
+  - Load: core 0 was at 100% (65% of real time; the test bit with noise took the exact
+    path). Fixed in d917bd5: 83-84% busy, no resyncs.
+  - Level, 8580: picosid in 8580 mode (profile 28) against the user's 8580, both sockets
+    0 dB: -9.4 dB, where normal tunes give -7.8 to -8.2 dB the same way (Coffee Bunker,
+    La Mer, 8 Speed). So within ~1.3 dB of the chip.
+  - Level, 6581: refrender, Techno Mix 1, AC RMS: "6581 average (22 chips)" 129 (profile 0;
+    nearly silent on the board), the 6581 chip profiles 11-1405 (median ~410), the 8580
+    average 2439, Wonderland XII 2899 for scale. The average sits at a null: from it,
+    WaveOffset 1200 -> 712, 1800 -> 268; VoiceDC -200 -> 550, +200 -> 867; SummerShift
+    200 -> 437 (`refrender --set "Resource=value;..."` over a profile). The parked voice's
+    DC nearly cancels at the mixer with the averaged parameters. Whether real 6581s are
+    loud here: a recording of Techno Mix 1 on a real 6581 decides; the profiles' fits
+    don't pin this level down (11-1405 across chips).
+  - **Jammer's Warped Speeds (8580) still overloads core 0 (2026-12-20):** 100% busy, bus
+    lag 1023, ~500 audio resyncs in 25 s. Board bench (PV_TIMING, 2 s from 11 s, as a
+    6581): 414 CPU cycles per SID cycle (budget 304): oscillators 148, envelopes 86, after
+    pv_clock3 55, frames 20, single cycles 14, writes 4. All three voices' control
+    registers are rewritten every ~250 cycles (noise combined with other waveforms, test,
+    ring, sync; voice 1's gate). Exact oscillator batches (pvcheck probe, 30 s): noise shift
+    pipeline 820k, noise+test with ring 649k (now fast: a noise output of 0 masks every
+    output), noise without test with a shift every few cycles 433k, others 796k.
+    - Tried and dropped: a fast-path branch for noise combined without test (waveNoise3,
+      bit-exact, -13 on this tune but +3.4 on every other tune: the check sits at the top
+      of waveFast3); an envelope loop with the state in locals (envActive3: worse, 86 -> 96,
+      it skips no work). The patch is in the session scratchpad only.
+    - What it would take: waveShift3 for more of the shift batches (probe shiftOk), and an
+      envelope batch that schedules its events (the LFSR match, envPipeline, the counter
+      step) instead of stepping each cycle. Judge speed with the board bench only.
+    - **Measured again (2026-12-20), as the 8580 it is, normal build (no PV_TIMING): 351.3.**
+      The timing build adds ~80 on Gloria and more here: judge changes on the normal build.
+      The 6581 runs paid 60 for a whole-batch ring0 fallback the 8580 never takes. Split
+      (timing build, 8580): oscillators 161 (Gloria's are 172: normal), envelopes 111
+      (Gloria 39), single cycles 14, writes 4, sync fallback 3. Per batch: a fast envelope
+      ~50, frozen ~100, exact ~190; voice 1's envelope was exact in 53% of batches.
+    - The exact envelope batches (pvcheck built with PV_ENVSTAT, 30 s, 8580): 4.6 M of the
+      9 M are the batch with the LFSR's rate match and nothing pending. The counter can't
+      step in it, so it is now in closed form (`envMatch3`, ce6d6f0): **351.3 -> 331.6**,
+      Gloria 223.1 -> 221.8. The other 4.4 M are the pipelines after the match (fast
+      attack and release at exponential period 1, the counter stepping).
+    - Tried and dropped (2026-12-20): `envExact3` with the state in locals (no gain:
+      109.7 -> 118.5 as a loop, 112.7 unrolled); `envPipe3`, one pending pipeline in closed
+      form (exact batches 9 M -> 146 k, envelopes 127 -> 109 in the timing build, but the
+      normal build 331.6 -> 332.2 and Gloria 221.8 -> 224.9). Code layout alone moves
+      Gloria by about 3. The patch is in the session scratchpad.
+    - Live on the U64 with ce6d6f0: still 100% busy for about half of 25 s, bus lag
+      ~1000/1024, 337 audio resyncs (about 500 before). About 10% short in the heavy
+      passages. Left: single cycles through the fast paths (~5), an overload rule that
+      steps the envelope counter on batch boundaries while behind (not bit-exact: the
+      user's call), or a higher clock (also the user's call).
+    - **Solved (2026-12-20, 36e0af0): plays live with no audio resyncs.** The user chose
+      the overload rule ("ok if one tune out of 80k fails"). Measured on a bench of the
+      tune's heaviest 2 s (16-18 s; the 11 s bench was not the worst), 8580, normal build:
+
+      | Firmware | Exact | Rule forced on (`O`) |
+      |---|---|---|
+      | ce6d6f0 | 348.4 | - |
+      | 09d5205, the rule | 348.4 | 324.5 |
+      | 11fef19, noiseQuiet | 306.8 | 281.1 |
+      | 36e0af0, envSleep, no drift | 303.8 | 277.8 |
+
+      - `noiseQuiet` (bit-exact): the worst window's exact oscillator batches were combined
+        noise locked up (wf $E/$F) at bit 19 or a pending shift. Locked, after one shift,
+        with output 0, a shift moves zeros into zeros: waveRunFrom ignores bit 19.
+      - `envSleep` (bit-exact, both modes): a frozen envelope (sustain level, or released to
+        0) takes the fast path with no rate matches; envWake works its LFSR and exponential
+        counter out from the cycles slept (matches every rate + 1 cycles). It helps every
+        tune: idle load 65.5% -> 50.5% (6581), 66.8% -> 53.1% (8580); Gloria 220.5 / 239.1.
+      - The rule (`pv_sid.approx`, on at 64 bus words behind, off below 16; the status
+        line counts `overloads`): a rate match's batch is exact (envMatch3), its state kept
+        in a shadow, and the step taken at once; pv_write (envelope registers), pv_clock and
+        pv_reset put the shadow back. Pending pipelines are resolved at once (envApprox3).
+        Frequency and pulse width writes skip the single cycles before them.
+      - Wrong turns, measured with `pvcheck -b -a` (now the board's timing under the
+        rule): resolving every step at once drifted by up to 36 (each gate toggle near a
+        match moved the counter by 1-2, and it added up); moving every write to the batch
+        boundary put gate and ADSR writes on the other side of an LFSR match, and the ADSR
+        delay bug made notes late or missing: Coffee Bunker off by up to 255 even with the
+        exact envelopes. Now the counter is off by 1 at most, in every dump.
+      - Live (U64, 8580 mode): bus lag at most ~115, no audio resyncs in 25 s; the rule
+        switches on ~90 times. (Each tune's start adds 65-80 audio resyncs to the counter,
+        light tunes too: that is the U64's load and reset, not the tune.)
+      - The threshold: at 64 the rule also switches on briefly in the two heaviest 6581
+        tunes, Sledged (11 times in 25 s, lag up to 72-75, 98% busy) and Jungle (2 times);
+        Justinblue tune 6, Tekno and Travelling Man stay exact. At 128 (tried) those stay
+        exact, but Warped Speeds sits at lag 134-176, the audio fill touches 30 and it gets
+        4 audio resyncs. The audio suffers from about lag 130, and Sledged needs 75: no
+        threshold leaves both a margin, so 64 it is (the counter off by 1 at most).
+      - Left: the RAM's .bss is 8 KB aligned and .data ends 72 bytes below a boundary: a
+        little more code costs 8 KB of heap (106.7 KB instead of 114.9). Find what is
+        aligned and place it so the padding goes. **Done (7272494):** the DMA rings.
+    - **Every heavy tune exact (2026-12-20, after a review by Fable):** the write-heavy
+      tunes were a different load from the benches. Sledged writes $D409 141,000 times a
+      second; Jungle, Tekno and Justinblue ~94,000 (control and frequency writes); nearly
+      every write has a single cycle or two before it, and those threw the fast paths'
+      state away. A Sledged bench (0.4 s from 10 s: 2 s of it, 282,000 writes, made an
+      image that didn't fit its slot and the board fell back to BOOTSEL).
+
+      | Firmware (normal build) | Sledged | Warped Speeds 16-18 s | Gloria 6581 / 8580 |
+      |---|---|---|---|
+      | 75b4d23 | 301.3 | 303.8 | 220.5 / 239.1 |
+      | 7272494, the DMA rings out of .bss | - | - | 220.4 |
+      | e8e546a, runs survive single cycles | 246.4 | 294.5 | 220.2 / 238.9 |
+      | 8f122c7, moving envelopes sleep | 246.8 | 266.1 | 223.9 / 239.6 |
+      | d3c975a, waveRing0, shiftPipe3 | 246.9 | 271.4 | 225.4 / 241.8 |
+
+      - 7272494: the audio ring's 8 KB alignment made .bss start at the next 8 KB boundary.
+        Both DMA rings now sit at the top of RAM, the heap's limit (HEAP_LIMIT) below them:
+        code costs heap byte for byte.
+      - e8e546a: pv_clock counts the runs down instead of zeroing them and leaves sleeping
+        envelopes asleep; a pulse width write keeps the runs, a control write keeps the
+        envelope's unless the gate changes; voiceSync returns at once with no sync bit.
+      - 8f122c7 (envStep): an envelope in attack, decay or release steps at a fixed period
+        with nothing pending, and after each step its state is the same; it sleeps with its
+        counter stepping, and envWake works the pipelines out from the last step. Runs stop
+        before a threshold, 0xff, 0 or the sustain level. Gloria pays ~2.7 on the 6581
+        (221.2 with PV_STEP=0).
+      - Live on the U64 (busy avg / max %, bus lag max; no audio resyncs in any):
+        Sledged 91.9 / 93.1, 6; Jungle 76.5, 4; Justinblue tune 6 79.3, 5; Tekno 79.0, 4;
+        **Warped Speeds 82.3 / 88.7, 22: the overload rule never switches on.** It stays as
+        a safety net (and is exact in the stepping runs: pvcheck -a, Warped Speeds' counter
+        off in 0.08% of voice cycles, was 5.57%).
+      - d3c975a: ranks 15-30 of the scan, played on the board, found YeyuyS stalling
+        (bus lag 997): voice 1 ringed by voice 3, voice 3 on a combined sawtooth (the
+        6581's MSB pulldown). Every such batch went through pv_clock 3 times (timing
+        build: 45.5 per SID cycle). Now waveRing0 runs voice 3 first. YeyuyS bench
+        (2 s from 12 s) 270.9 -> 247.8; live 75%, lag 47.
+        Also from fuzzing: noiseQuiet (11fef19) had left the shift pipeline at 0 on the
+        fast path, and a waveform change before its phase 2 then wrote the wrong
+        output back (seed 191, at cycle 99,980,785). The fast path now keeps the
+        pipeline. Warped Speeds' bench went from 266.1 to 271.4. Live it's unchanged: 82.1 /
+        88.6, lag 14, and Sledged 91.4, lag 6. pvcheck's even fuzz seeds were the next odd seed's
+        ("| 1"); they're mixed now.
+      - **HVSC scan 2 (2026-12-20/21, `hvsc-scan2.md`):** all of HVSC on both models,
+        exact everywhere, with a cost model calibrated on the board. 93 songs fell behind;
+        nearly all were voices held on combined noise, each now on a fast path (exact on
+        every saved dump, both models, the LAZY_RUN=37 build, fuzz) and played live:
+        a963603 noiseStill (frequency 0: Ryshka 344.7 -> 241.4, live 78-82%),
+        d9c652a noiseDark (output masked off, the register refilled by a test bit: First
+        Digi 206.0, live 69%), 6ec6ac7 (test and ring with a test-held ring source:
+        Hermanni 219.9, live 73-78% on both chips), dc27aec (noise+pulse, test, ring: the
+        table is 0xfff, ring moves nothing; Kanke Lakritsnapp 93%, Indicator part 1 77%,
+        Glitch Bitch 76% live, all 6581). Benches at 6ec6ac7: Sledged 247.7, Warped Speeds
+        271.2, Gloria 225.0 / 241.2; dc27aec's Gloria 225.0. Left: Lft's Scene Spirit
+        on the 8580 (three envelopes at rate 0: overload rule 26 times in 184 s, lag 83).
+        Recorded against the real 8580: the same but for 7 audio resyncs in 180 s (~2 ms
+        holds), each at a lag of 86-109: the rule came on at 64, the 2 ms audio ring runs
+        dry at ~85. The rule now switches on at 32 and off at 8: no resyncs, lag 62 at most,
+        the rule ~70 times in 180 s (envelopes off by one step at most, in 0.01% of voice
+        cycles); the lean build one resync in 200 s (lag 87). Released as 0.5.
+      - Left from the review, not done: a 1-2 cycle pv_clockN for the single cycles
+        (Sledged: ~25 of 336 in the timing build), one shared run for the three envelopes,
+        a precomputed kind byte for waveFast3's dispatch, filter writes without single
+        cycles, and core0Loop's per-word checks. pvcheck's fuzz has no model or pulldown
+        switches.
+  - **RAM:** the firmware runs from RAM (.text ~115 KB); the heap region is from __end__ to
+    0x20080000 (~107 KB), and ~82 KB of it is claimed at boot ("74876 in use, 7384 free in
+    the arena" is malloc's view, not the headroom). Inlining a big function into every
+    voice and model (+79 KB of .text) left no heap: the board hung at boot without USB, and
+    with the A/B slots there is no BOOTSEL fallback (the user had to hold BOOT).
+  - The sample loudness setting (config protocol) is applied only on the 8580
+    (`pfilter8580.c` volumeDC); on the 6581 it is stored and does nothing.
+
 ## The Ultimate 64 menu (2026-12-19, on the user's U64E-II)
 
 U64 firmware work in a local worktree of 1541ultimate, branch
@@ -875,6 +1041,45 @@ after the 22-chip average; our copy appends them so no number moves).
   autoconfig fix (update.ue2, 2026-12-19 23:43), not yet installed.
 - Wonderland XII Digi part 1 (Swallow) on the U64's board, 8580 average: core 0 98.4% avg
   on the board's older firmware, 86.1% on today's (bus lag max 21 -> 5, no audio resyncs).
+
+## Recorded against residfp and a real 8580 (2026-12-20, v0.4 on the U64's board)
+
+The U64's audio stream, compared with refrender renders of vsid dumps of the same tunes
+(aligned by the envelopes, one gain; LSD in third-octave bands, 60 Hz-12 kHz):
+
+- **Wonderland XII Digi part 1** (6581 tune, ~44000 writes/s), profile 0 vs residfp's 6581
+  average: level within +-0.7 dB every second, no dropouts in 65 s. The spectrum is flat
+  to 4 kHz, then the board's known rolloff (-3 dB at 8-16 kHz, -6 at 20 kHz); the
+  render's energy below 30 Hz (the digi's $D418 steps) the U64's input doesn't pass.
+- **8 Speed Thingy (VE-8x)**, picosid (8580 average, socket 1, panned left) and the real
+  8580 (socket 2, right) in one take: against residfp's 8580 average LSD 0.6 dB
+  (picosid) and 0.4 (the chip). picosid against the chip: within 0.2 dB to 8 kHz, -0.8
+  at 8-16k, -2.2 above; waveform correlation 0.946, envelope 0.995. Load 82.4% avg, 86.7%
+  max, nothing dropped; the 16 audio resyncs all at the tune's start (the player's reset).
+- **La Mer** (LMan, 8580 tune, ~32000 writes/s), the same setup: LSD 0.7 dB against
+  residfp for both. picosid against the chip: within 0.3 dB to 8 kHz, -1.9 above;
+  waveform correlation 0.961 (per second median 0.974), envelope 0.985, no dropouts. Load
+  87.4% avg, 92.5% max. The first ~3 s correlate less: the audio buffer refills after the
+  start's resyncs (fill 1035 -> 2048), so the delay grows to 8.3 ms (~0.08% slow meanwhile).
+- **Coffee Bunker** (LMan, 8580 tune), the same setup: the heaviest so far, core 0 89.7%
+  avg, 95.1% max, nothing dropped, resyncs only at the start. LSD 0.7 (picosid) and 0.8
+  (the chip) against residfp; picosid against the chip: within 0.4 dB to 8 kHz, -1.7
+  above, waveform correlation 0.940, envelope 0.995 (seconds 6-23 lower, 0.83-0.9: the
+  spectra differ ~1 dB there, this chip's filter against the average). Notes after a
+  silence start ~5 ms earlier on the chip than on picosid, and picosid's onsets match
+  residfp's within 0.2 ms: a chip-vs-model difference (the envelope's counter state?), not
+  the board.
+- **picosid was 8.36 ms behind the chip:** the audio buffer (`audio fill` 2048 frames at
+  246314 frames/s = 8.3 ms). A stereo tune with picosid in one socket and a real SID in
+  the other played one side 8 ms late. **Now 2.13 ms** (2026-12-20): the status line has
+  the lowest fill of each second (`audio fill N (min M)`); during play the dips were 15-30
+  frames, at most 130 (Coffee Bunker, La Mer, Wonderland, 8 Speed; console read), so
+  the target is 512 frames (`PICOSID_AUDIO_TARGET`), with no resyncs during play. A C64
+  reset drains the ring whatever its size: ~67 resyncs at a tune's start (16-19 before),
+  in the silence. Flash writes pause the audio DMA on purpose, so saves don't drain it.
+- U64 notes: with the SID player's autoconfig on, the player sets the mixer itself (the
+  chosen socket centred), so manual mixer settings need autoconfig off. Both sockets at
+  $D400 both play; once socket 2 stayed silent until the addresses were set again.
 
 ## D. Later: the FPGA
 

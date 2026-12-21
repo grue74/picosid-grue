@@ -104,6 +104,11 @@ set_source_files_properties(${CORE}/pfilter6581_fpu.c ${CORE}/pfilter8580.c PROP
 # everything runs from RAM: the per-cycle code must not wait on the flash
 pico_set_binary_type(picosid copy_to_ram)
 pico_add_linker_script_override_path(picosid ${CMAKE_CURRENT_LIST_DIR}/ld GLOB_FILES)
+# the DMA rings (bus 4 KB, audio 8 KB, each aligned to its size) at the top of RAM, the
+# heap below them (picosid.cpp: busRing, audioRing)
+set(PICOSID_RING_BASE 0x2007D000)
+target_compile_definitions(picosid PRIVATE PICOSID_RING_BASE=${PICOSID_RING_BASE})
+target_link_options(picosid PRIVATE -Wl,--defsym=HEAP_LIMIT=${PICOSID_RING_BASE})
 pico_enable_stdio_usb(picosid 1)
 # core 1 calls tud_task() itself; the SDK's background task would run on core 0's timer
 target_compile_definitions(picosid PRIVATE PICO_STDIO_USB_ENABLE_IRQ_BACKGROUND_TASK=0)

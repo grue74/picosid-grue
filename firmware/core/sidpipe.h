@@ -23,6 +23,8 @@
 
 #ifdef PV_TIMING
 extern "C" uint32_t pv_t_pre, pv_t_wave, pv_t_env;
+extern "C" uint32_t pv_t_fall, pv_n_sync, pv_n_ring0, pv_t_w[3], pv_t_e[3], pv_n_path[3][4];
+extern "C" uint32_t pv_n_branch[3][4], pv_n_runcalc[3], pv_n_runlen[3][4], pv_t_cat[3][6], pv_t_runcalc[3], pv_t_ecat[3][3], pv_n_ecat[3][3];
 #define SP_NOW() (*(volatile uint32_t *)0xE0001004u)
 #endif
 
@@ -245,11 +247,19 @@ struct VoicePipe
     {
         if (!(w & BUS_CS) && !(w & BUS_RW))
         {
-            clockPending();
+            // the cycles before the write, one at a time (0-2 of them). Behind the bus (the
+            // overload rule, pv.approx) a frequency, pulse width or filter write goes before
+            // them instead (up to 2 cycles early, no single cycles; a filter write can land
+            // in the frame before). Not a control or ADSR
+            // write: moved by a cycle or two, a gate or rate change lands on the other side
+            // of an LFSR match, and the ADSR delay bug turns that into a note missed or
+            // late (pvcheck -a: Coffee Bunker's envelopes off by up to 255)
+            const int reg = (w >> BUS_ADDR_SHIFT) & 31;
+            if (!pv.approx || (reg < 0x15 && reg % 7 >= 4))
+                clockPending();
 #ifdef PV_TIMING
             const uint32_t tw = SP_NOW();
 #endif
-            const int reg = (w >> BUS_ADDR_SHIFT) & 31;
             const uint8_t value = static_cast<uint8_t>(w);
             pv_write(&pv, reg, value);
             if (regs)

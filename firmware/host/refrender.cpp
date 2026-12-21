@@ -27,6 +27,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <vector>
 
 #include "SID.h"
@@ -48,6 +49,7 @@ int main(int argc, char** argv)
     }
     // the ablation switches, anywhere on the command line
     int tableStep = 1;
+    const char* extraValues = nullptr;    // --set "Resource=value;...": over the profile's
     int fixedMode = 0;   // 1 = fixed filter, 2 = check
     int fixedDiv = 1;
     bool fixedAvg = false;
@@ -70,6 +72,7 @@ int main(int argc, char** argv)
             else if (!std::strcmp(a, "--fixed-cic")) fixedCic = true;
             else if (!std::strcmp(a, "--filter-div") && i + 1 < argc) ablation.filterDivider = std::atoi(argv[++i]);
             else if (!std::strcmp(a, "--table-step") && i + 1 < argc) tableStep = std::atoi(argv[++i]);
+            else if (!std::strcmp(a, "--set") && i + 1 < argc) extraValues = argv[++i];
             else argv[n++] = argv[i];
         }
         argc = n;
@@ -98,6 +101,15 @@ int main(int argc, char** argv)
     {
         std::fprintf(stderr, "no %s profile \"%s\" (refrender --list)\n", is8580 ? "8580" : "6581", profile);
         return 1;
+    }
+    if (extraValues)
+    {
+        const ChipProfile* p = profile && *profile ? findChipProfile(sid.getChipModel(), profile) : nullptr;
+        const std::string v = std::string(p ? p->values : "") + ";" + extraValues;
+        if (is8580)
+            applyChipSettings(sid, parseChipSettings8580(v.c_str()));
+        else
+            applyChipSettings(sid, parseChipSettings6581(v.c_str()));
     }
     if (tableStep > 1 && !is8580)
         sid.picosidDecimateTables(tableStep);

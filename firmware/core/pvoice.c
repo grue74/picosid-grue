@@ -9,9 +9,42 @@
 #include "pvoice.h"
 
 #include <stddef.h>
+#ifdef PV_ENVSTAT
+/* host (pvcheck): the exact envelope batches by cause (statePipeline, newExpPeriod,
+ * envPipeline, expPipeline, resetLfsr, a rate match within 3 cycles), state, and whether
+ * the counter stepped; the last two causes outside attack by the exponential period */
+#include <stdio.h>
+static unsigned long pv_envstat[6][3][2], pv_envper[32][2];
+static void __attribute__((destructor)) pv_envstatPrint(void)
+{
+    static const char *const cause[6] = { "statePipe", "newExp", "envPipe", "expPipe",
+                                          "resetLfsr", "match" };
+    static const char *const st[3] = { "attack", "decay", "release" };
+    for (int c = 0; c < 6; c++)
+        for (int s = 0; s < 3; s++)
+            if (pv_envstat[c][s][0] | pv_envstat[c][s][1])
+                fprintf(stderr, "env exact %-9s %-7s: %8lu no step, %8lu step\n", cause[c], st[s],
+                        pv_envstat[c][s][0], pv_envstat[c][s][1]);
+    for (int p = 0; p < 32; p++)
+        if (pv_envper[p][0] | pv_envper[p][1])
+            fprintf(stderr, "  expPeriod %2d: %8lu no step, %8lu step\n", p, pv_envper[p][0], pv_envper[p][1]);
+}
+#endif
 
 #define PV_INLINE static inline __attribute__((always_inline))
 
+#ifndef PV_SLEEP
+#define PV_SLEEP 1      /* envSleep (0: frozen envelopes clocked per match, for timing it) */
+#endif
+#ifndef PV_RING0
+#define PV_RING0 1      /* waveRing0 (0: such batches through pv_clock) */
+#endif
+#ifndef PV_STEP
+#define PV_STEP 1       /* envStep: moving envelopes asleep too (0: per match, for timing it) */
+#endif
+#ifndef PV_KEEP
+#define PV_KEEP 1       /* envApproxKeep (0: the overload rule's step a batch later) */
+#endif
 #ifndef PV_SHIFT3
 #define PV_SHIFT3 1     /* waveShift3 (0: the exact code, for timing the difference) */
 #endif
@@ -19,7 +52,21 @@
 #ifdef PV_TIMING
 /* board timing (development): CPU cycles in pv_clock3's parts, from the DWT counter */
 uint32_t pv_t_pre, pv_t_wave, pv_t_env;
+/* the whole-batch fallback (a sync within 3 cycles, or ring0Unsure), per-voice times, and
+ * per voice the batches on each slow path (PV_PROF's parts) */
+uint32_t pv_t_fall, pv_n_sync, pv_n_ring0, pv_t_w[3], pv_t_e[3], pv_n_path[3][4];
+/* per voice: waveFast3's branches (plain, pulldown, test held, general), waveRunFrom
+ * calls, and the runs it gave (0-2, 3-8, 9-29, 30+ cycles) */
+uint32_t pv_n_branch[3][4], pv_n_runcalc[3], pv_n_runlen[3][4];
+/* per voice, CPU cycles: waveFast3 by branch (4), waveShift3, waveExact3; waveRunFrom */
+uint32_t pv_t_cat[3][6], pv_t_runcalc[3];
+/* per voice, the envelope: CPU cycles and batches on the fast, frozen and exact paths */
+uint32_t pv_t_ecat[3][3], pv_n_ecat[3][3];
+static int pv_lastBranch;
+#define PV_BRANCH(b) (pv_n_branch[col][b]++, pv_lastBranch = (b))
 #define PV_NOW() (*(volatile uint32_t *)0xE0001004u)
+#else
+#define PV_BRANCH(b) ((void)0)
 #endif
 
 #ifdef PV_PROFILE
@@ -27,7 +74,10 @@ uint32_t pv_t_pre, pv_t_wave, pv_t_env;
  * code, whose envelope did, whose envelope took envFrozen3, and whose oscillator took
  * waveShift3 */
 uint64_t pv_prof[3][4];
+uint64_t pv_prof_fall;      /* batches run as 3 pv_clock calls (sync, ring0) */
 #define PV_PROF(voice, part) (pv_prof[voice][part]++)
+#elif defined(PV_TIMING)
+#define PV_PROF(voice, part) (pv_n_path[voice][part]++)
 #else
 #define PV_PROF(voice, part) ((void)0)
 #endif
@@ -369,6 +419,9 @@ PV_INLINE void envClock(pv_voice *v)
 
 /* ---------------------------------------------------------------- writes, sync, reset */
 
+static void envRestore(pv_voice *v);     /* the overload rule (envApproxKeep) */
+static void envWake(pv_sid *s, pv_voice *v);
+
 static void voiceSync(pv_sid *s, int sync)
 {
     if (sync)
@@ -383,10 +436,12 @@ static void voiceSync(pv_sid *s, int sync)
         }
     }
     s->nextVoiceSync = 0x7fffffff;
+    if (!(s->v[0].sync | s->v[1].sync | s->v[2].sync))
+        return;                     /* no voice syncs (after every write: keep it short) */
     for (int i = 0; i < 3; i++)
     {
         const pv_voice *v = &s->v[i];
-        if (v->test || v->freq == 0 || !s->v[(i + 1) % 3].sync)
+        if (!s->v[(i + 1) % 3].sync || v->test || v->freq == 0)
             continue;
         const uint32_t t = ((0x7fffff - v->acc) & 0xffffff) / v->freq + 1;
         if (t < (uint32_t)s->nextVoiceSync)
@@ -453,6 +508,20 @@ static void writeControl(pv_sid *s, pv_voice *v, uint8_t control)
     }
 }
 
+/* before a write that changes the envelope (a gate change, attack/decay, sustain/release):
+ * the exact state, and its run unknown */
+PV_INLINE void envTouch(pv_sid *s, pv_voice *v, int i)
+{
+    if ((s->lazyMask >> i) & 1)
+        envWake(s, v);              /* envSleep: the LFSR and the exponential counter */
+    if ((s->shadowMask >> i) & 1)
+    {
+        envRestore(v);              /* the overload rule's early step: the exact state */
+        s->shadowMask &= (uint8_t)~(1u << i);
+    }
+    v->envRun = 0;
+}
+
 void pv_write(pv_sid *s, int reg, uint8_t value)
 {
     if (reg < 0 || reg > 0x14)
@@ -460,16 +529,48 @@ void pv_write(pv_sid *s, int reg, uint8_t value)
         voiceSync(s, 0);        /* as SidCore::write: after every register */
         return;
     }
-    pv_voice *v = &s->v[reg / 7];
-    v->waveRun = v->envRun = 0;     /* pv_clock3's runs: unknown */
+    const int i = reg / 7;
+    pv_voice *v = &s->v[i];
+    /* pv_clock3's runs: unknown again only where the write changes what they were worked
+     * out from. waveRunFrom reads no pulse width (a pulse width write keeps the run: Sledged
+     * writes $D409 141,000 times a second) except for combined noise standing (noiseStill),
+     * and the envelope's only a gate or ADSR change. */
     switch (reg % 7)
     {
-    case 0: v->freq = (v->freq & 0xff00) | value; break;
-    case 1: v->freq = ((uint32_t)value << 8 & 0xff00) | (v->freq & 0xff); break;
-    case 2: v->pw = (v->pw & 0xf00) | value; break;
-    case 3: v->pw = ((uint32_t)value << 8 & 0xf00) | (v->pw & 0x0ff); break;
-    case 4: writeControl(s, v, value); break;
+    case 0:
+        v->waveRun = 0;
+        v->freq = (v->freq & 0xff00) | value;
+        break;
+    case 1:
+        v->waveRun = 0;
+        v->freq = ((uint32_t)value << 8 & 0xff00) | (v->freq & 0xff);
+        break;
+    case 2:
+        v->pw = (v->pw & 0xf00) | value;
+        if (v->waveform > 8)
+            v->waveRun = 0;
+        break;
+    case 3:
+        v->pw = ((uint32_t)value << 8 & 0xf00) | (v->pw & 0x0ff);
+        if (v->waveform > 8)
+            v->waveRun = 0;
+        break;
+    case 4:
+    {
+        if ((uint8_t)(value & 1) != v->gate)
+            envTouch(s, v, i);
+        const uint32_t was = (uint32_t)v->waveform << 4 | (uint32_t)v->test << 3
+                           | (uint32_t)v->sync << 1;
+        const uint32_t ringWas = v->ringMsbMask;
+        writeControl(s, v, value);
+        if ((value & 0xfa) != was || v->ringMsbMask != ringWas)
+            v->waveRun = 0;
+        if ((value & 8) != (was & 8))
+            s->v[(i + 1) % 3].waveRun = 0;  /* the next voice's ring source (testNoiseStill) */
+        break;
+    }
     case 5:
+        envTouch(s, v, i);
         v->attack = (value >> 4) & 0x0f;
         v->decay = value & 0x0f;
         if (v->state == PV_ATTACK)
@@ -478,6 +579,7 @@ void pv_write(pv_sid *s, int reg, uint8_t value)
             v->rate = ratePos[v->decay];
         break;
     case 6:
+        envTouch(s, v, i);
         v->sustain = (value & 0xf0) | ((value >> 4) & 0x0f);
         v->release = value & 0x0f;
         if (v->state == PV_RELEASE)
@@ -489,6 +591,14 @@ void pv_write(pv_sid *s, int reg, uint8_t value)
 
 void pv_reset(pv_sid *s)
 {
+    for (int i = 0; i < 3; i++)       /* the counter and the LFSR stay: the exact ones */
+    {
+        if ((s->shadowMask >> i) & 1)
+            envRestore(&s->v[i]);
+        if ((s->lazyMask >> i) & 1)
+            envWake(s, &s->v[i]);
+    }
+    s->shadowMask = 0;
     for (int i = 0; i < 3; i++)
     {
         pv_voice *v = &s->v[i];
@@ -539,7 +649,10 @@ void pv_set_pulldowns(pv_sid *s, const int16_t *pulldownTables)
     /* each voice's table from its waveform again (NULL tables: none, until new ones come) */
     s->pulldownTables = pulldownTables;
     for (int i = 0; i < 3; i++)
+    {
         setPulldown(s, &s->v[i]);
+        s->v[i].waveRun = 0;        /* worked out through the old table (testNoiseStill) */
+    }
 }
 
 void pv_set_model(pv_sid *s, int is6581, const int16_t *pulldownTables)
@@ -559,6 +672,10 @@ void pv_init(pv_sid *s, int is6581, const int16_t *waveTables, const int16_t *pu
     if (ratePos[1] == 0)
         initRatePos();
     s->is6581 = (uint8_t)(is6581 != 0);
+    s->approx = 0;
+    s->shadowMask = 0;
+    s->lazyMask = 0;
+    s->cycles = 0;
     s->waveTables = waveTables;
     s->pulldownTables = pulldownTables;
     for (int i = 0; i < 3; i++)
@@ -579,6 +696,8 @@ void pv_init(pv_sid *s, int is6581, const int16_t *waveTables, const int16_t *pu
         v->pulseOutput = 0;
         v->waveOut = 0;
         v->acc = 0x555555;
+        v->stepDir = 0;             /* envStep: no run */
+        v->ringSrc = &s->v[(i + 2) % 3];
         v->freq = 0;
         v->triSawPipeline = 0x555;
         v->osc3 = 0;
@@ -620,23 +739,117 @@ void pv_init(pv_sid *s, int is6581, const int16_t *waveTables, const int16_t *pu
  * for 3 cycles each voice's oscillator, and each envelope, takes a fast path with its state
  * in registers when nothing rare can happen in them, else the exact per-cycle code. */
 
-/* Noise combined with another waveform, locked up: the shift register and the noise output
- * are 0 (the writeback has cleared them) and the test bit is off. Then each cycle's
- * writeback keeps them 0 and the output is the pulldown of 0: the fast path's general
- * branch computes the same, without the writeback. A shift (bit 19) still ends the run. */
-PV_INLINE int noiseLocked(const pv_voice *v)
-{
-    return !v->test && (v->shiftRegister | v->noiseOutput) == 0;
-}
-
 /* For how many cycles from now may the oscillator take the fast path? Until a noise shift
  * starts (accumulator bit 19 rising), the floating DAC fades, or the test bit's shift
  * register reset; never with a shift pending, nor with noise combined with another
- * waveform unless it is locked up (noiseLocked). */
+ * waveform unless its output is masked off (noiseDark), the test bit holds it still
+ * (testNoiseStill) or it stands at frequency 0 (noiseStill). */
 #define RUN_FOREVER 0x7fffffffu
+
+/* Noise combined with another waveform under the test bit: the accumulator stands and
+ * nothing shifts, but each cycle's writeback copies the output to the noise output
+ * (writeShiftRegister), which masks the next output. Once that has settled (the noise
+ * output is the last output, and the output it gives is the same again) and no ring
+ * modulation moves the table index, every cycle repeats it: the fast path's general
+ * branch computes the same. $D418 sample players park all three voices so ($F9: every
+ * waveform, test, gate; Dooshek's Techno Mix, Myth, Reiter's tunes): core 0 ran at 65% of
+ * real time on them. */
+static int testNoiseStill(const pv_voice *v)
+{
+    if (!v->test || v->noiseOutput != v->waveOut)
+        return 0;
+    uint32_t ix = v->acc >> 12;
+    /* Without triangle and sawtooth (noise+pulse) the table is 0xfff everywhere, so ring
+     * modulation moves nothing. Players hold a voice so, $CC/$CF (noise+pulse, test, ring)
+     * with the frequency still written every frame: on the 6581 the noise output doesn't
+     * mask it off, and the exact cycles put Ziphoid's Indicator part 1, Peter Sanden's
+     * Kanke Lakritsnapp and Ne7's Glitch Bitch behind by up to 2.8 s. */
+    if (v->ringMsbMask != 0 && (v->waveform & 3) != 0)
+    {
+        /* ring modulation moves the table index, but a noise output of 0 masks every
+         * output to 0 (Warped Speeds: voice 3 at noise+triangle+ring+test). The fast
+         * path's general branch computes it per cycle. */
+        if (v->noiseOutput == 0 && v->noNoiseOrNoise == 0
+            && (v->pulldown == NULL || v->pulldown[0] == 0))
+            return 1;
+        /* nor does it when the voice it reads has its test bit set too: that accumulator
+         * stands. Its test bit going off ends the run (pv_write). Init routines park all
+         * three voices so, $9E (noise+triangle, test, ring, sync): Jab's Hermanni spent
+         * 0.9 s with every oscillator on the exact code, 541 CPU cycles per SID cycle. */
+        if (!v->ringSrc->test)
+            return 0;
+        ix = (v->acc ^ (~v->ringSrc->acc & v->ringMsbMask)) >> 12;
+    }
+    uint32_t out = (uint32_t)v->wave[ix] & (v->noPulse | 0xfff) & v->noNoiseOrNoise;
+    if (v->pulldown != NULL)
+        out = (uint32_t)v->pulldown[out];
+    return out == v->waveOut;
+}
+
+/* Noise combined with another waveform, dark: the noise output is 0 and the register's
+ * output bits are 0 (the writeback has cleared them), the test bit off. The output masks
+ * to 0 whatever the accumulator does, so the output is the pulldown of 0 and the writeback
+ * clears nothing more; only a shift (bit 19, which ends the run) brings register bits to
+ * the output. The fast path's general branch computes the same, without the writeback.
+ * The register needn't be empty (locked up): a test bit each frame refills it (JO's First Digi: voice 1 at $F3, every waveform, re-armed by
+ * $F9 every frame; the exact cycles put core 0 behind and the board stalled). */
+PV_INLINE int noiseDark(const pv_voice *v)
+{
+    return !v->test && v->noiseOutput == 0 && (v->shiftRegister & ~SHIFT_MASK) == 0;
+}
+
+/* Noise combined with another waveform, standing: frequency 0 and no test bit, nothing
+ * shifting and no ring modulation, so the accumulator, the table index and the pulse
+ * output stand. Once the writeback has settled (the output is the same again, and it
+ * clears no more bits of the noise output or the register) every cycle repeats it: the
+ * fast path computes the same without the writeback. A pulse width write ends the run (it
+ * can change the output). Silent voices are parked so: Bo Mellberg's Ryshka leaves voice 3
+ * at $D1 (noise+pulse+triangle, gate) with frequency 0, Zamzara likewise; the exact cycles
+ * put core 0 at 345 CPU cycles per SID cycle, over budget, and the board fell behind. */
+static int noiseStill(const pv_voice *v)
+{
+    if (v->test || v->freq != 0 || v->shiftPipeline != 0 || v->ringMsbMask != 0)
+        return 0;
+    if (v->msbPulldown && (v->acc & 0x800000) && !(v->waveOut & 0x800))
+        return 0;                               /* the pulldown is about to clear bit 23 */
+    uint32_t out = (uint32_t)v->wave[v->acc >> 12] & (v->noPulse | v->pulseOutput)
+        & v->noNoiseOrNoise;
+    if (v->pulldown != NULL)
+        out = (uint32_t)v->pulldown[out];
+    return out == v->waveOut && (v->noiseOutput & out) == v->noiseOutput
+        && (v->shiftRegister & (SHIFT_MASK | noiseWriteback(out))) == v->shiftRegister;
+}
+
+/* Combined noise locked up (noiseDark, the whole register 0), after a shift (shiftLatch and testOrReset 0) and
+ * with the output 0: a noise shift then shifts zeros into zeros and writes back a 0, and the
+ * output stays 0. Only shiftPipeline moves (2, 1, 0): the fast path keeps it (shiftPipe3),
+ * for a control write may change the waveform before its phase 2, which then writes the
+ * new waveform's output back into the register (fuzz seed 191 found that: a pipeline left
+ * at 0 put the 6581's MSB pulldown and the sync out of step). So the shifts need no exact
+ * cycles. Jammer's Warped Speeds holds voices at noise+tri+saw ($E0/$F0) for seconds: each
+ * bit 19 rise sent the voice to the exact code, a quarter of its batches in the tune's
+ * heaviest part. */
+PV_INLINE int noiseQuiet(const pv_voice *v)
+{
+    return v->waveform > 8 && !v->test
+        && (v->shiftRegister | v->noiseOutput | v->waveOut | v->shiftLatch | v->testOrReset) == 0
+        && (v->pulldown == NULL || v->pulldown[0] == 0);
+}
+
+/* combined noise on the fast path: the shift pipeline as the exact code leaves it after the
+ * batch (bit 19 rising in its last cycle: 2, in its second: 1; one from before has run out).
+ * Only a quiet voice's runs pass a rise (noiseQuiet); its phases change nothing else. */
+PV_INLINE void shiftPipe3(pv_voice *v, const uint32_t accOut[3])
+{
+    if (v->waveform > 8)
+        v->shiftPipeline = ((accOut[2] & ~accOut[1]) & 0x80000) ? 2
+                         : ((accOut[1] & ~accOut[0]) & 0x80000) ? 1 : 0;
+}
+
 static uint32_t waveRunFrom(const pv_voice *v)
 {
-    if (v->shiftPipeline || (v->waveform > 8 && !noiseLocked(v)))
+    if ((v->shiftPipeline && !noiseQuiet(v))
+        || (v->waveform > 8 && !noiseDark(v) && !testNoiseStill(v) && !noiseStill(v)))
         return 0;
     uint32_t run = RUN_FOREVER;
     if (v->waveform == 0 && v->floatingTtl != 0 && v->floatingTtl - 1 < run)
@@ -646,7 +859,7 @@ static uint32_t waveRunFrom(const pv_voice *v)
         if (v->shiftRegisterReset != 0 && v->shiftRegisterReset - 1 < run)
             run = v->shiftRegisterReset - 1;
     }
-    else if (v->freq != 0)
+    else if (v->freq != 0 && !noiseQuiet(v))
     {
         /* bit 19 rises when the low 20 bits pass 0x80000 from below (freq < 0x80000) */
         const uint32_t x = v->acc & 0xfffff;
@@ -685,6 +898,7 @@ PV_INLINE void waveFast3(pv_voice *v, const uint32_t prevAcc[3], uint32_t accOut
     if (v->waveform != 0 && !test && v->pulldown == NULL
         && !(v->msbPulldown && v->waveform != 2))
     {
+        PV_BRANCH(0);
         /* the common case: one plain waveform (or noise), no pulldown, no test bit. The
          * output mask is (noPulse | pulse) & noNoiseOrNoise, pulse 0 or 0xfff. */
         const uint32_t freq = v->freq;
@@ -720,11 +934,13 @@ PV_INLINE void waveFast3(pv_voice *v, const uint32_t prevAcc[3], uint32_t accOut
             v->osc3 = out;
         /* the plain sawtooth's MSB pulldown changes nothing: its output bit 11 is bit 23 */
         v->msbRising = (uint8_t)(((~old & acc) >> 23) & 1);
+        shiftPipe3(v, accOut);
         return;
     }
 
     if (v->waveform != 0 && !test && !v->msbPulldown)
     {
+        PV_BRANCH(1);
         /* a combined waveform (a pulldown, no test bit, no MSB pulldown): as above, the
          * output through the pulldown. Only the batch's last OSC3 is kept, so the 8580's
          * late tri/saw goes through the pulldown once, not every cycle (Fortress of Narzod
@@ -761,9 +977,52 @@ PV_INLINE void waveFast3(pv_voice *v, const uint32_t prevAcc[3], uint32_t accOut
         else
             v->osc3 = out;
         v->msbRising = (uint8_t)(((~old & acc) >> 23) & 1);
+        shiftPipe3(v, accOut);
         return;
     }
 
+    if (test && v->waveform != 0 && v->ringMsbMask == 0)
+    {
+        PV_BRANCH(2);
+        /* the test bit holds the accumulator and no ring modulation moves the index: every
+         * cycle computes the same output (pulse 0xfff), so once for the 3. Not when the MSB
+         * pulldown would clear bit 23 (the index moves after the first cycle). The $D418
+         * sample players' parked voices ($F9) live here: per cycle this cost core 0 ~110
+         * CPU cycles per SID cycle. */
+        const uint32_t ix = acc >> 12;
+        const uint32_t mask = (v->noPulse | 0xfff) & v->noNoiseOrNoise;
+        uint32_t out = (uint32_t)v->wave[ix] & mask;
+        if (v->pulldown != NULL)
+            out = (uint32_t)v->pulldown[out];
+        uint32_t msbRising = v->msbRising;
+        int still = 1;
+        if (v->msbPulldown && (out & 0x800) == 0)
+        {
+            if (acc & 0x800000)
+                still = 0;
+            msbRising = 0;
+        }
+        if (still)
+        {
+            for (int k = 0; k < 3; k++)
+            {
+                w[k][col] = (uint16_t)out;
+                accOut[k] = acc;
+            }
+            if (pipe8580)
+                v->triSawPipeline = (uint32_t)v->wave[ix];
+            v->testOrReset = 1;
+            if (v->shiftRegisterReset != 0)
+                v->shiftRegisterReset -= 3;
+            v->pulseOutput = ((acc >> 12) >= pw) ? 0xfff : 0x000;
+            v->waveOut = out;
+            v->osc3 = out;
+            v->msbRising = (uint8_t)msbRising;
+            return;
+        }
+    }
+
+    PV_BRANCH(3);
     const uint32_t freq = test ? 0 : v->freq;       /* the test bit holds the accumulator */
     uint32_t out = v->waveOut;
     uint32_t osc3 = v->osc3;
@@ -811,6 +1070,8 @@ PV_INLINE void waveFast3(pv_voice *v, const uint32_t prevAcc[3], uint32_t accOut
             accOut[k] = acc;
         }
         v->triSawPipeline = triSaw;
+        if (!test)
+            shiftPipe3(v, accOut);
     }
     else
     {
@@ -957,13 +1218,28 @@ PV_INLINE void envFast3(pv_voice *v, uint8_t e[3][3], int col)
 PV_INLINE int wave3(pv_voice *v, const uint32_t prevAcc[3], uint32_t accOut[3],
                     uint16_t w[3][3], int col, int is6581)
 {
+#ifdef PV_TIMING
+    uint32_t tw0 = PV_NOW();
+#endif
     if (v->waveRun < 3)
+    {
         v->waveRun = waveRunFrom(v);
+#ifdef PV_TIMING
+        pv_n_runcalc[col]++;
+        pv_n_runlen[col][v->waveRun < 3 ? 0 : v->waveRun < 9 ? 1 : v->waveRun < 30 ? 2 : 3]++;
+        const uint32_t twr = PV_NOW();
+        pv_t_runcalc[col] += twr - tw0;
+        tw0 = twr;
+#endif
+    }
     if (v->waveRun >= 3)
     {
         waveFast3(v, prevAcc, accOut, w, col, is6581);
         if (v->waveRun != RUN_FOREVER)
             v->waveRun -= 3;
+#ifdef PV_TIMING
+        pv_t_cat[col][pv_lastBranch] += PV_NOW() - tw0;
+#endif
         return 1;
     }
     v->waveRun = 0;
@@ -971,11 +1247,230 @@ PV_INLINE int wave3(pv_voice *v, const uint32_t prevAcc[3], uint32_t accOut[3],
     {
         waveShift3(v, prevAcc, accOut, w, col, is6581);
         PV_PROF(col, 2 + 1);
+#ifdef PV_TIMING
+        pv_t_cat[col][4] += PV_NOW() - tw0;
+#endif
         return 1;
     }
     waveExact3(v, prevAcc, accOut, w, col, is6581);
     PV_PROF(col, 0);
+#ifdef PV_TIMING
+    pv_t_cat[col][5] += PV_NOW() - tw0;
+#endif
     return 0;
+}
+
+/* A batch with the rate match in it (envRunFrom: 0-2 cycles to it) and nothing pending:
+ * the counter can't step in these 3 cycles (a step comes 3 or more cycles after the match),
+ * so the batch is the counter 3 times, and the match's effects (the LFSR reset, then the
+ * exponential counter or, in attack, the envelope pipeline) in closed form. As envClock
+ * cycle by cycle, for a rate of 2 or more (the LFSR then can't match again in the batch). */
+PV_INLINE int envMatchOk(const pv_voice *v)
+{
+    return !(v->newExpPeriod | v->statePipeline | v->envPipeline | v->expPipeline | v->resetLfsr)
+        && v->rate >= 2;
+}
+
+static __attribute__((noinline)) void envMatch3(pv_voice *v, uint8_t e[3][3], int col, uint32_t r)
+{
+    const uint8_t c = v->counter;
+    v->env3 = c;
+    e[0][col] = e[1][col] = e[2][col] = c;
+    if (r == 2)                     /* the match in the last cycle */
+    {
+        v->lfsr = v->rate;
+        v->resetLfsr = 1;
+        return;
+    }
+    /* the cycle after the match: the LFSR reset, then the counter's pipelines */
+    uint32_t envPipe = 0, expPipe = 0, expCounter = v->expCounter;
+    const uint32_t state = v->state;
+    if (state == PV_ATTACK)
+    {
+        expCounter = 0;
+        envPipe = 2;
+    }
+    else if (v->counterEnabled && ++expCounter == v->expPeriod)
+        expPipe = v->expPeriod != 1 ? 2 : 1;
+    uint32_t lfsr = 1;
+    if (r == 0)                     /* and one cycle more */
+    {
+        if (envPipe)
+            envPipe = 1;
+        else if (expPipe == 2)
+            expPipe = 1;
+        else if (expPipe == 1)
+        {
+            expPipe = 0;
+            expCounter = 0;
+            if ((state == PV_DECAY_SUSTAIN && c != v->sustain) || state == PV_RELEASE)
+                envPipe = 1;
+        }
+        lfsr = 2;
+    }
+    v->lfsr = (uint16_t)lfsr;
+    v->resetLfsr = 0;
+    v->expCounter = expCounter;
+    v->envPipeline = envPipe;
+    v->expPipeline = expPipe;
+}
+
+/* Overload (pv_sid.approx, set while core 0 is behind the bus): an envelope batch off the
+ * fast path takes what is pending (the envelope's pipeline, the exponential counter's, the
+ * LFSR reset) and a rate match inside the batch at once, without the 1-4 cycle pipeline
+ * delays, and holds the counter for the 3 cycles. The LFSR keeps its exact timing, so the
+ * rates stay exact; only the counter steps move by a few cycles. A state change
+ * (statePipeline, after a gate write or at the attack's peak) still goes the exact way. */
+PV_INLINE void envApproxStep(pv_voice *v, uint32_t *counter, uint32_t *enabled)
+{
+    if (!*enabled)
+        return;
+    if (v->state == PV_ATTACK)
+    {
+        *counter = (*counter + 1) & 0xff;
+        if (*counter == 0xff)
+        {
+            v->nextState = PV_DECAY_SUSTAIN;
+            v->statePipeline = 3;
+        }
+    }
+    else
+    {
+        *counter = (*counter - 1) & 0xff;
+        if (*counter == 0)
+            *enabled = 0;
+    }
+    switch (*counter)               /* setExpCounter, taken at once */
+    {
+    case 0xff:
+    case 0x00: v->expPeriod = 1; break;
+    case 0x5d: v->expPeriod = 2; break;
+    case 0x36: v->expPeriod = 4; break;
+    case 0x1a: v->expPeriod = 8; break;
+    case 0x0e: v->expPeriod = 16; break;
+    case 0x06: v->expPeriod = 30; break;
+    }
+}
+
+/* the rate match's effect: in attack a counter step, else the exponential counter */
+PV_INLINE void envApproxMatch(pv_voice *v, uint32_t *counter, uint32_t *enabled)
+{
+    if (v->state == PV_ATTACK)
+    {
+        v->expCounter = 0;
+        envApproxStep(v, counter, enabled);
+    }
+    else if (*enabled && ++v->expCounter == v->expPeriod)
+    {
+        v->expCounter = 0;
+        if ((v->state == PV_DECAY_SUSTAIN && *counter != v->sustain) || v->state == PV_RELEASE)
+            envApproxStep(v, counter, enabled);
+    }
+}
+
+static __attribute__((noinline)) void envApprox3(pv_voice *v, uint8_t e[3][3], int col)
+{
+    uint32_t counter = v->counter, enabled = v->counterEnabled;
+    if (v->envPipeline)
+    {
+        v->envPipeline = 0;
+        envApproxStep(v, &counter, &enabled);
+    }
+    if (v->expPipeline)
+    {
+        v->expPipeline = 0;
+        v->expCounter = 0;
+        if ((v->state == PV_DECAY_SUSTAIN && counter != v->sustain) || v->state == PV_RELEASE)
+            envApproxStep(v, &counter, &enabled);
+    }
+    const uint32_t rate = v->rate;
+    uint32_t lfsr = v->lfsr;
+    if (v->resetLfsr)               /* the match was in the last cycle: the reset now */
+    {
+        v->resetLfsr = 0;
+        envApproxMatch(v, &counter, &enabled);
+        lfsr = rate < 3 ? rate : 3;
+    }
+    else
+    {
+        const uint32_t d = rate >= lfsr ? rate - lfsr : rate + LFSR_PERIOD - lfsr;
+        if (d >= 3)
+        {
+            lfsr += 3;
+            if (lfsr >= LFSR_PERIOD)
+                lfsr -= LFSR_PERIOD;
+        }
+        else                        /* the match in cycle d, the reset after it */
+        {
+            envApproxMatch(v, &counter, &enabled);
+            lfsr = 2 - d;
+            if (lfsr > rate)
+                lfsr = rate;
+        }
+    }
+    v->lfsr = (uint16_t)lfsr;
+    v->counter = (uint8_t)counter;
+    v->counterEnabled = (uint8_t)enabled;
+    v->env3 = (uint8_t)counter;
+    e[0][col] = e[1][col] = e[2][col] = (uint8_t)counter;
+}
+
+/* Overload, a batch with the rate match and nothing pending: envMatch3 has left the
+ * envelope as the exact code has it, its step still in a pipeline. A gate write before the
+ * next clock reads those pipelines (a release step pending at a gate-on becomes an attack
+ * step), so the state is kept in the voice's shadow and pv_write puts it back for a write
+ * to the voice's envelope registers. Then the step is taken at once, and the next batches
+ * take the fast path. Without the shadow each gate toggle near a match moved the counter
+ * by 1-2, and the moves added up (Warped Speeds: off by up to 36). */
+static __attribute__((noinline)) void envApproxKeep(pv_sid *s, pv_voice *v, int col)
+{
+    v->shadow.expCounter = v->expCounter;
+    v->shadow.expPeriod = v->expPeriod;
+    v->shadow.statePipeline = v->statePipeline;
+    v->shadow.envPipeline = v->envPipeline;
+    v->shadow.expPipeline = v->expPipeline;
+    v->shadow.lfsr = v->lfsr;
+    v->shadow.counter = v->counter;
+    v->shadow.counterEnabled = v->counterEnabled;
+    v->shadow.resetLfsr = v->resetLfsr;
+    v->shadow.nextState = v->nextState;
+    s->shadowMask |= (uint8_t)(1u << col);
+
+    uint32_t counter = v->counter, enabled = v->counterEnabled;
+    if (v->envPipeline)
+    {
+        v->envPipeline = 0;
+        envApproxStep(v, &counter, &enabled);
+    }
+    else if (v->expPipeline)
+    {
+        v->expPipeline = 0;
+        v->expCounter = 0;
+        if ((v->state == PV_DECAY_SUSTAIN && counter != v->sustain) || v->state == PV_RELEASE)
+            envApproxStep(v, &counter, &enabled);
+    }
+    else                            /* resetLfsr: the match in the last cycle */
+    {
+        v->resetLfsr = 0;
+        v->lfsr = 0;                /* as the reset cycle leaves it, before its count */
+        envApproxMatch(v, &counter, &enabled);
+    }
+    v->counter = (uint8_t)counter;
+    v->counterEnabled = (uint8_t)enabled;
+}
+
+static __attribute__((noinline)) void envRestore(pv_voice *v)
+{
+    v->expCounter = v->shadow.expCounter;
+    v->expPeriod = v->shadow.expPeriod;
+    v->statePipeline = v->shadow.statePipeline;
+    v->envPipeline = v->shadow.envPipeline;
+    v->expPipeline = v->shadow.expPipeline;
+    v->lfsr = v->shadow.lfsr;
+    v->counter = v->shadow.counter;
+    v->counterEnabled = v->shadow.counterEnabled;
+    v->resetLfsr = v->shadow.resetLfsr;
+    v->nextState = v->shadow.nextState;
 }
 
 /* A frozen envelope: its counter can't change (release at 0, or decay/sustain at the
@@ -1027,28 +1522,368 @@ PV_INLINE void envFrozen3(pv_voice *v, uint8_t e[3][3], int col)
     v->resetLfsr = (uint8_t)resetLfsr;
 }
 
-PV_INLINE int env3(pv_voice *v, uint8_t e[3][3], int col)
+/* A frozen envelope (envFrozen) with nothing pending sleeps: it takes the fast path with
+ * no rate matches, and envWake works out the LFSR and the exponential counter from the
+ * cycles slept when something needs them (a write to the voice's envelope registers, a
+ * single cycle, or LAZY_RUN cycles passing). Its counter can't change while it sleeps.
+ * The matches are periodic: with the LFSR at L, the first comes in cycle rate - L (the
+ * LFSR counts up, wrapping at LFSR_PERIOD), and then every rate + 1 cycles: the match
+ * cycle holds the LFSR at the rate, and the next resets it and counts it to 1. Each reset
+ * counts the exponential counter (counter enabled), which reaching its period starts its
+ * pipeline: 2 cycles (1 at period 1), then it is 0 again. Rate 3 or more: the pipeline
+ * ends before the next reset. Bit-exact, and in both modes: a sustained note or a voice
+ * released to 0 had a slow batch every rate + 1 cycles (every third batch at rate 0). */
+#ifndef LAZY_RUN               /* a small one (-DLAZY_RUN=37u) tests envWake hard */
+#define LAZY_RUN 0xffffffu          /* the longest sleep before a wake and a new sleep */
+#endif
+
+PV_INLINE int envSleepOk(const pv_voice *v)
 {
-    if (v->envRun < 3)
-        v->envRun = envRunFrom(v);
-    if (v->envRun >= 3)
+    return envFrozen(v) && !(v->expPipeline | v->resetLfsr)
+        && v->rate >= 3 && v->rate != RATE_NEVER;
+}
+
+static __attribute__((noinline)) void envSleep(pv_sid *s, pv_voice *v, uint8_t e[3][3], int col)
+{
+    v->stepDir = 0;                 /* still (envStep: a moving one) */
+    v->lazyAt = s->cycles;          /* this batch's first cycle */
+    v->lazyLfsr = v->lfsr;
+    s->lazyMask |= (uint8_t)(1u << col);
+    envFast3(v, e, col);            /* the LFSR: unused until envWake */
+    v->envRun = LAZY_RUN;
+}
+
+static __attribute__((noinline)) void envWake(pv_sid *s, pv_voice *v)
+{
+    s->lazyMask &= (uint8_t)~(1u << (v - s->v));
+    v->envRun = 0;
+    const int stepping = v->stepDir != 0;   /* envStep: the next step not run yet */
+    v->stepDir = 0;
+    const uint32_t n = s->cycles - v->lazyAt;          /* cycles run asleep */
+    const uint32_t r = v->rate, l0 = v->lazyLfsr;
+    const uint32_t m0 = r >= l0 ? r - l0 : r + LFSR_PERIOD - l0;   /* the first match */
+    if (n <= m0)                    /* no match yet */
     {
-        envFast3(v, e, col);
-        if (v->envRun != RUN_FOREVER)
-            v->envRun -= 3;
-        return 1;
+        const uint32_t l = l0 + n;
+        v->lfsr = (uint16_t)(l >= LFSR_PERIOD ? l - LFSR_PERIOD : l);
+        return;
     }
+    const uint32_t t = r + 1;       /* match to match */
+    const uint32_t since = n - 1 - m0;                  /* cycles run after the first match */
+    const uint32_t o = since % t;   /* 0: the last cycle run was a match */
+    if (o == 0)
+    {
+        v->lfsr = (uint16_t)r;
+        v->resetLfsr = 1;
+    }
+    else
+        v->lfsr = (uint16_t)o;
+    if (since == 0 || !v->counterEnabled)
+        return;
+    if (stepping && v->state == PV_ATTACK)
+    {
+        /* one match before the step: its reset (the exponential counter 0, the envelope
+         * pipeline 2), then the pipeline counting down (since 1-2) */
+        v->expCounter = 0;
+        v->envPipeline = 3 - since;
+        return;
+    }
+    const uint32_t resets = (since - 1) / t + 1;
+    const uint32_t q = (since - 1) % t;                 /* cycles after the last reset */
+    const uint32_t p = v->expPeriod, e0 = v->expCounter;
+    if (e0 >= p)                    /* past the period (a shorter one came): no match */
+    {
+        v->expCounter = e0 + resets;
+        return;
+    }
+    const uint32_t c = (e0 + resets) % p;
+    const uint32_t pipe = p != 1 ? 2 : 1;
+    if (c == 0 && q < pipe)         /* the last reset reached the period: its pipeline runs */
+    {
+        v->expCounter = p;
+        v->expPipeline = pipe - q;
+    }
+    else if (stepping && c == 0 && q == pipe)
+    {
+        v->expCounter = 0;          /* the pipeline ended: the envelope pipeline, the step next */
+        v->envPipeline = 1;
+    }
+    else
+        v->expCounter = c;
+}
+
+/* A moving envelope (attack; decay or release with the counter enabled) with nothing
+ * pending steps at a fixed period: in attack 3 cycles after each rate match (the reset,
+ * the envelope pipeline 2, 1, the step), in decay and release 3 cycles after the match
+ * whose reset brings the exponential counter to its period (4 above period 1: the
+ * exponential pipeline is 2 there), so every rate + 1 cycles times the period. After each
+ * step the state is the same: nothing pending, the exponential counter 0, the LFSR 3 (4).
+ * So the envelope sleeps as envSleep's does, its counter stepping at those cycles
+ * (envStep3, pv_clock), and envWake works out the pipelines from the last step. The run
+ * stops before a step that would change more than the counter: to a period threshold
+ * (setExpCounter), 0xff, 0 or the sustain level. Jammer's Warped Speeds runs two voices
+ * in fast attacks and releases: about half their batches were slow. */
+PV_INLINE uint32_t envStepRun(const pv_voice *v, uint32_t done)
+{
+    if (!v->stepsLeft)
+        return 0;                   /* the next step is a special one: wake before it */
+    const uint32_t r = v->stepAt - done;
+    return r < LAZY_RUN ? r : LAZY_RUN;
+}
+
+static uint32_t envStepsAllowed(const pv_voice *v)
+{
+    static const uint8_t special[7] = { 0x00, 0x06, 0x0e, 0x1a, 0x36, 0x5d, 0xff };
+    const uint32_t c = v->counter;
+    if (v->state == PV_ATTACK)
+    {
+        for (int i = 0; i < 7; i++)
+            if (special[i] > c)
+                return special[i] - c - 1;
+        return 0;                   /* 0xff: the next step wraps to 0 */
+    }
+    uint32_t below = 0;
+    for (int i = 6; i >= 0; i--)
+        if (special[i] < c)
+        {
+            below = special[i];
+            break;
+        }
+    if (c == 0)
+        return 0;
+    if (v->state == PV_DECAY_SUSTAIN && v->sustain < c && v->sustain > below)
+        below = v->sustain;
+    return c - below - 1;
+}
+
+PV_INLINE int envStepOk(const pv_voice *v)
+{
+    if (v->newExpPeriod | v->statePipeline | v->envPipeline | v->expPipeline | v->resetLfsr)
+        return 0;
+    if (!v->counterEnabled || v->rate < 3 || v->rate == RATE_NEVER)
+        return 0;
+    if (v->state == PV_ATTACK)
+        return v->counter < 0xff;
+    if (v->expCounter >= v->expPeriod)
+        return 0;                   /* past the period (a shorter one came): no step soon */
+    return v->state == PV_RELEASE || v->counter != v->sustain;
+}
+
+/* the step: the counter, and the state after it as the new anchor */
+PV_INLINE void envStepDo(pv_voice *v)
+{
+    v->counter = (uint8_t)(v->counter + v->stepDir);
+    v->lazyAt = v->stepAt + 1;
+    v->lazyLfsr = v->stepLfsr;
+    v->expCounter = 0;
+    v->stepAt += v->stepEvery;
+    v->stepsLeft--;
+}
+
+/* the batch with the rate match (0-2 cycles away) and nothing pending: the run starts; its
+ * first step is 3 or more cycles after the match, so not in this batch */
+static __attribute__((noinline)) int envStepStart(pv_sid *s, pv_voice *v, uint8_t e[3][3], int col)
+{
+    const uint32_t steps = envStepsAllowed(v);
+    if (steps == 0)
+        return 0;
+    const uint32_t c = s->cycles, r = v->rate, l0 = v->lfsr;
+    const uint32_t m0 = r >= l0 ? r - l0 : r + LFSR_PERIOD - l0;
+    const uint32_t t = r + 1;
+    uint32_t first;
+    if (v->state == PV_ATTACK)
+    {
+        first = m0 + 3;
+        v->stepEvery = t;
+        v->stepLfsr = 3;
+        v->stepDir = 1;
+    }
+    else
+    {
+        const uint32_t p = v->expPeriod, pipe = p != 1 ? 2 : 1;
+        first = m0 + (p - v->expCounter - 1) * t + pipe + 2;
+        v->stepEvery = p * t;
+        v->stepLfsr = (uint8_t)(pipe + 2);
+        v->stepDir = -1;
+    }
+    v->stepAt = c + first;
+    v->stepsLeft = (uint16_t)(steps < 0xffff ? steps : 0xffff);
+    v->lazyAt = c;
+    v->lazyLfsr = l0;
+    s->lazyMask |= (uint8_t)(1u << col);
+    envFast3(v, e, col);            /* the counter 3 times; the LFSR: unused until envWake */
+    v->envRun = envStepRun(v, c + 3);
+    return 1;
+}
+
+/* a run's batch with its step in it (0-2 cycles from the batch's start) */
+static __attribute__((noinline)) void envStep3(pv_sid *s, pv_voice *v, uint8_t e[3][3], int col)
+{
+    const uint32_t k0 = v->stepAt - s->cycles;
+    const uint8_t c0 = v->counter;
+    envStepDo(v);
+    const uint8_t c1 = v->counter;
+    e[0][col] = k0 > 0 ? c0 : c1;
+    e[1][col] = k0 > 1 ? c0 : c1;
+    e[2][col] = c1;
+    v->env3 = k0 <= 1 ? c1 : c0;    /* the counter after the batch's second cycle */
+    v->envRun = envStepRun(v, s->cycles + 3);
+}
+
+/* pv_clock's envelope cycle (cycle number now) with an envelope asleep: one copy out of
+ * line (inlined, pv_clock's six envClocks took 3.4 KB more) */
+static __attribute__((noinline)) void envClockLazy(pv_sid *s, uint32_t now)
+{
+    for (int i = 0; i < 3; i++)
+    {
+        pv_voice *v = &s->v[i];
+        if (!((s->lazyMask >> i) & 1))
+            envClock(v);
+        else if (!v->stepDir)
+            ;                       /* asleep: its counter can't change */
+        else if (!v->stepsLeft || v->stepAt - now >= LAZY_RUN)
+        {
+            envWake(s, v);          /* a special step next (or the LAZY_RUN test's wake) */
+            envClock(v);
+        }
+        else
+        {
+            v->env3 = v->counter;
+            if (now == v->stepAt)
+            {
+                envStepDo(v);
+                v->envRun = envStepRun(v, now + 1);
+            }
+        }
+    }
+}
+
+#ifdef PV_TIMING
+#define PV_ECAT(c) (pv_t_ecat[col][c] += PV_NOW() - te0, pv_n_ecat[col][c]++)
+#else
+#define PV_ECAT(c) ((void)0)
+#endif
+
+/* an envelope's batch off the fast path, the rarer cases (frozen with something pending,
+ * the exact code): one copy out of line. Inlined in each of the six env3 calls they took
+ * 1-2 KB more, and the RAM's 8 KB .bss alignment can turn that into 8 KB. */
+static __attribute__((noinline)) int envRest3(pv_voice *v, uint8_t e[3][3], int col)
+{
+#ifdef PV_TIMING
+    const uint32_t te0 = PV_NOW();
+#endif
     if (envFrozen(v))
     {
         envFrozen3(v, e, col);
         v->envRun = 0;
         PV_PROF(col, 2);
+        PV_ECAT(1);
         return 1;
     }
+#ifdef PV_ENVSTAT
+    const int cause = v->statePipeline ? 0 : v->newExpPeriod ? 1 : v->envPipeline ? 2
+                    : v->expPipeline ? 3 : v->resetLfsr ? 4 : 5;
+    const uint8_t c0 = v->counter;
+    const int st = v->state;
+    const uint32_t per = v->expPeriod;
+#endif
     envExact3(v, e, col);
+#ifdef PV_ENVSTAT
+    pv_envstat[cause][st][v->counter != c0]++;
+    if (cause >= 4 && st != PV_ATTACK)
+        pv_envper[per > 30 ? 31 : per][v->counter != c0]++;
+#endif
     v->envRun = 0;
     PV_PROF(col, 1);
+    PV_ECAT(2);
     return 0;
+}
+
+PV_INLINE int env3(pv_sid *s, pv_voice *v, uint8_t e[3][3], int col, int approx)
+{
+#ifdef PV_TIMING
+    const uint32_t te0 = PV_NOW();
+#endif
+    if (v->envRun < 3)
+    {
+        if ((s->lazyMask >> col) & 1)
+        {
+            if (v->stepDir && v->stepsLeft && v->stepAt - s->cycles < 3)
+            {
+                envStep3(s, v, e, col);
+                PV_ECAT(0);
+                return 1;
+            }
+            envWake(s, v);
+        }
+        v->envRun = envRunFrom(v);
+    }
+    if (v->envRun >= 3)
+    {
+        envFast3(v, e, col);
+        if (v->envRun != RUN_FOREVER)
+            v->envRun -= 3;
+        PV_ECAT(0);
+        return 1;
+    }
+    if (PV_SLEEP && envSleepOk(v))
+    {
+        envSleep(s, v, e, col);
+        PV_ECAT(1);
+        return 1;
+    }
+    if (PV_STEP && envStepOk(v) && envStepStart(s, v, e, col))
+    {
+        PV_ECAT(1);
+        return 1;
+    }
+    if (approx && !(v->statePipeline | v->newExpPeriod))
+    {
+        if (envMatchOk(v))
+        {
+            envMatch3(v, e, col, v->envRun);
+            if (PV_KEEP && (v->resetLfsr | v->envPipeline | v->expPipeline))
+                envApproxKeep(s, v, col);
+        }
+        else
+            envApprox3(v, e, col);
+        v->envRun = 0;
+        PV_ECAT(1);
+        return 1;
+    }
+    if (envMatchOk(v))
+    {
+        envMatch3(v, e, col, v->envRun);
+        v->envRun = 0;
+        PV_PROF(col, 2);
+        PV_ECAT(1);
+        return 1;
+    }
+    return envRest3(v, e, col);
+}
+
+/* Voice 1 ring-modulated by voice 3, and voice 3's output pulls its accumulator's MSB down
+ * (a combined sawtooth on the 6581): voice 1 reads voice 3's accumulator after voice 3's
+ * output in the cycle before, so it can't be worked out ahead. With voice 3 reading no
+ * other voice (its ring mask 0) the batch takes voice 3 first, then voice 1 with voice 3's
+ * accumulator after each output (and this cycle's step), then voice 2. Before, every such
+ * batch went to pv_clock 3 times: JosSs's YeyuyS (6581) holds it for stretches, ~1,300 CPU
+ * cycles a batch, and core 0 fell ~850 bus words behind. One copy (the 6581's only: the
+ * pulldown is the 6581's). */
+static __attribute__((noinline)) int waveRing0(pv_sid *s, uint16_t w[3][3])
+{
+    pv_voice *const v = s->v;
+    static const uint32_t none[3] = { 0, 0, 0 };
+    uint32_t out2[3], acc2[3], acc0[3], acc1[3];
+    const uint32_t a = v[2].acc;
+    const uint32_t f = v[2].test ? 0 : v[2].freq;
+    int fast = wave3(&v[2], none, out2, w, 2, 1);
+    acc2[0] = (a + f) & 0xffffff;
+    acc2[1] = (out2[0] + f) & 0xffffff;
+    acc2[2] = (out2[1] + f) & 0xffffff;
+    fast += wave3(&v[0], acc2, acc0, w, 0, 1);
+    fast += wave3(&v[1], acc0, acc1, w, 1, 1);
+    return fast;
 }
 
 /* pv_clock3's body, with the chip model a constant: one copy per model, so the fast paths
@@ -1059,14 +1894,27 @@ PV_INLINE int clock3Model(pv_sid *s, uint16_t w[3][3], uint8_t e[3][3], const in
 #ifdef PV_TIMING
     const uint32_t t0 = PV_NOW();
 #endif
+    s->shadowMask = 0;
     /* voice 0's ring modulation reads voice 2's accumulator before voice 2's output in the
      * same cycle: predictable unless voice 2's output pulls its MSB down (a combined saw;
      * for the plain sawtooth the pulldown changes nothing) */
     const int ring0Unsure = v[0].ringMsbMask && v[2].msbPulldown && v[2].waveform != 2;
-    if (s->nextVoiceSync <= 3 || ring0Unsure)
+    if (s->nextVoiceSync <= 3 || (ring0Unsure && (!PV_RING0 || v[2].ringMsbMask)))
     {
+#ifdef PV_TIMING
+        if (s->nextVoiceSync <= 3)
+            pv_n_sync++;
+        else
+            pv_n_ring0++;
+#endif
+#ifdef PV_PROFILE
+        pv_prof_fall++;
+#endif
         for (int k = 0; k < 3; k++)
             pv_clock(s, w[k], e[k]);
+#ifdef PV_TIMING
+        pv_t_fall += PV_NOW() - t0;
+#endif
         return 0;
     }
 
@@ -1086,22 +1934,46 @@ PV_INLINE int clock3Model(pv_sid *s, uint16_t w[3][3], uint8_t e[3][3], const in
 #ifdef PV_TIMING
     const uint32_t t1 = PV_NOW();
 #endif
-    int fast = wave3(&v[0], acc2, acc0, w, 0, is6581);
-    fast += wave3(&v[1], acc0, acc1, w, 1, is6581);
-    fast += wave3(&v[2], acc1, unused, w, 2, is6581);
 #ifdef PV_TIMING
-    const uint32_t t2 = PV_NOW();
+    uint32_t ta, tb, tc;
+#define PV_LAP(acc_, from_, to_) (to_ = PV_NOW(), acc_ += to_ - from_)
+#else
+#define PV_LAP(acc_, from_, to_) ((void)0)
 #endif
-    fast += env3(&v[0], e, 0);
-    fast += env3(&v[1], e, 1);
-    fast += env3(&v[2], e, 2);
+    int fast;
+    if (ring0Unsure)
+    {
+        fast = waveRing0(s, w);     /* voice 3 first (it reads no voice: see above) */
+        PV_LAP(pv_t_w[0], t1, tc);
+    }
+    else
+    {
+        fast = wave3(&v[0], acc2, acc0, w, 0, is6581);
+        PV_LAP(pv_t_w[0], t1, ta);
+        fast += wave3(&v[1], acc0, acc1, w, 1, is6581);
+        PV_LAP(pv_t_w[1], ta, tb);
+        fast += wave3(&v[2], acc1, unused, w, 2, is6581);
+        PV_LAP(pv_t_w[2], tb, tc);
+    }
 #ifdef PV_TIMING
-    const uint32_t t3 = PV_NOW();
+    const uint32_t t2 = tc;
+#endif
+    const int approx = s->approx;
+    fast += env3(s, &v[0], e, 0, approx);
+    PV_LAP(pv_t_e[0], t2, ta);
+    fast += env3(s, &v[1], e, 1, approx);
+    PV_LAP(pv_t_e[1], ta, tb);
+    fast += env3(s, &v[2], e, 2, approx);
+    PV_LAP(pv_t_e[2], tb, tc);
+#undef PV_LAP
+#ifdef PV_TIMING
+    const uint32_t t3 = tc;
     pv_t_pre += t1 - t0;
     pv_t_wave += t2 - t1;
     pv_t_env += t3 - t2;
 #endif
     s->nextVoiceSync -= 3;
+    s->cycles += 3;
     return fast;                    /* 0-6: how many of the six parts took the fast path */
 }
 
@@ -1115,13 +1987,14 @@ int pv_slow_reasons(const pv_sid *s)
 {
     int r = 0;
     if (s->nextVoiceSync <= 3) r |= 1 << 1;
-    if (s->v[0].ringMsbMask && s->v[2].msbPulldown && s->v[2].waveform != 2) r |= 1 << 2;
+    if (s->v[0].ringMsbMask && s->v[2].msbPulldown && s->v[2].waveform != 2
+        && s->v[2].ringMsbMask) r |= 1 << 2;
     for (int i = 0; i < 3; i++)
     {
         const pv_voice *v = &s->v[i];
         if (v->test && v->shiftRegisterReset - 1 < 3) r |= 1 << 3;
         if (v->shiftPipeline) r |= 1 << 4;
-        if (v->waveform > 8 && !noiseLocked(v)) r |= 1 << 5;
+        if (v->waveform > 8 && !noiseDark(v) && !testNoiseStill(v) && !noiseStill(v)) r |= 1 << 5;
         const uint32_t x = v->acc & 0xfffff;
         if (x < 0x80000 && x + 3 * v->freq >= 0x80000) r |= 1 << 6;
         if (v->waveform == 0 && v->floatingTtl - 1 < 3) r |= 1 << 7;
@@ -1172,15 +2045,47 @@ PV_FAST void pv_clock(pv_sid *s, uint16_t wave[3], uint8_t env[3])
 {
     const int is6581 = s->is6581;
     pv_voice *const v = s->v;
-    v[0].waveRun = v[1].waveRun = v[2].waveRun = 0;     /* pv_clock3's runs: unknown */
-    v[0].envRun = v[1].envRun = v[2].envRun = 0;
+    if (s->shadowMask)              /* the exact code from the exact state (envApproxKeep) */
+    {
+        for (int i = 0; i < 3; i++)
+            if ((s->shadowMask >> i) & 1)
+            {
+                envRestore(&v[i]);
+                v[i].envRun = 0;
+            }
+        s->shadowMask = 0;
+    }
+    const uint32_t now = s->cycles;
 
+    /* pv_clock3's runs count this cycle (a run is cycles the fast path may take: the exact
+     * cycle does the same). Sledged, Jungle and Tekno write 94,000-141,000 times a second,
+     * nearly every write with a single cycle before it: zeroing the runs here cost each
+     * write a run worked out again per voice. */
+    for (int i = 0; i < 3; i++)
+    {
+        if (v[i].waveRun - 1 < RUN_FOREVER - 1)
+            v[i].waveRun--;
+        if (v[i].envRun - 1 < RUN_FOREVER - 1)
+            v[i].envRun--;
+    }
     waveClock(&v[0], is6581);
     waveClock(&v[1], is6581);
     waveClock(&v[2], is6581);
-    envClock(&v[0]);
-    envClock(&v[1]);
-    envClock(&v[2]);
+    /* a sleeping envelope sleeps on (envSleep: its counter can't change, envWake counts
+     * this cycle; envStep: its counter steps in its cycle) */
+    if (!(v[0].stepDir | v[1].stepDir | v[2].stepDir))
+    {
+        const uint32_t lazy = s->lazyMask;
+        if (!(lazy & 1))
+            envClock(&v[0]);
+        if (!(lazy & 2))
+            envClock(&v[1]);
+        if (!(lazy & 4))
+            envClock(&v[2]);
+    }
+    else
+        envClockLazy(s, now);
+    s->cycles = now + 1;
 
     /* residfp's order: each voice's output sees the voice before it after its output */
     wave[0] = (uint16_t)waveOutput(&v[0], v[2].acc, is6581);
@@ -1191,5 +2096,8 @@ PV_FAST void pv_clock(pv_sid *s, uint16_t wave[3], uint8_t env[3])
     env[2] = v[2].counter;
 
     if (--s->nextVoiceSync == 0)
-        voiceSync(s, 1);
+    {
+        voiceSync(s, 1);            /* an accumulator reset: the runs unknown */
+        v[0].waveRun = v[1].waveRun = v[2].waveRun = 0;
+    }
 }

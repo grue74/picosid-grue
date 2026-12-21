@@ -25,7 +25,8 @@
 #include <cstdlib>
 #include <malloc.h>
 #include <cstdarg>
-extern "C" char __end__;  // the heap's start (the linker script)
+extern "C" char __end__;      // the heap's start (the linker script)
+extern "C" char __HeapLimit;  // its end: the DMA rings above it (CMakeLists.txt)
 #include <cstring>
 
 #include "pico/stdlib.h"
@@ -125,6 +126,15 @@ Shared shared;
 // core 0's counters, for the status line
 volatile uint32_t pioStalls;            // the PIO FIFO was full: Φ2 cycles lost
 volatile uint32_t busLagMax;            // the most bus words core 0 was behind the DMA
+volatile uint32_t overloads;            // core 0 fell behind: the envelopes' overload rule on
+volatile bool approxForce;              // 'O': the overload rule always on (the bench)
+// the overload rule (pv_sid.approx): on when core 0 is this many bus words behind, off
+// again below OVERLOAD_OFF. Most tunes stay under 10; the heaviest played live reached 22
+// (Warped Speeds, now) and 47 (YeyuyS); Warped Speeds at 192 sat at ~200 for seconds. At
+// 64 the rule came too late: the audio ring (2 ms) runs dry at ~85 behind, and Lft's Scene
+// Spirit on the 8580 reached 86-109 (7 audio resyncs in 180 s). At 32: 0 and 1 in two
+// 200 s runs (the full and the lean build), lag 62 and 87 at most.
+constexpr uint32_t OVERLOAD_ON = 32, OVERLOAD_OFF = 8;
 volatile uint32_t core0IdleCycles;      // CPU cycles core 0 found no bus word waiting
 volatile uint32_t busWords;             // packed bus words read
 volatile uint32_t core0Beat;            // core 0 is alive (the watchdog checks it)
@@ -497,15 +507,34 @@ uint sm;
 // behind by a few writes' work. 1024 words is over 1000 SID cycles of slack even then.
 constexpr uint32_t BUS_RING_WORDS = 1024;
 constexpr uint32_t BUS_RING_MASK = BUS_RING_WORDS - 1;
-alignas(BUS_RING_WORDS * 4) uint32_t busRing[BUS_RING_WORDS];
+// The DMA's ring mode needs the bus ring (4 KB) and the audio ring (8 KB) aligned to their
+// size. They sit at the top of RAM, above the heap (CMakeLists.txt: PICOSID_RING_BASE, the
+// heap's limit): in .bss the 8 KB alignment made .bss start at the next 8 KB boundary, and
+// a little more code could cost 8 KB of heap.
+constexpr uintptr_t BUS_RING_ADDR = PICOSID_RING_BASE;
+constexpr uintptr_t AUDIO_RING_ADDR = PICOSID_RING_BASE + BUS_RING_WORDS * 4;
+static_assert(BUS_RING_ADDR % (BUS_RING_WORDS * 4) == 0, "the bus ring's alignment");
+#define busRing (*reinterpret_cast<uint32_t (*)[BUS_RING_WORDS]>(BUS_RING_ADDR))
 uint busDma;
 
 // The audio ring: core 1 writes the PWM levels, the DMA (paced by the PWM's wrap) puts one in
-// the PWM's compare register per period. Half full: ~8 ms of sound against the stalls (core
-// 1's USB; core 0 falling behind the bus by up to ~200 words in a busy tune, then catching up).
+// the PWM's compare register per period. The fill core 1 keeps it at (AUDIO_TARGET) is sound
+// held against the stalls (core 1's USB; core 0 falling behind the bus in a busy tune, then
+// catching up), and it's the output's latency too: until 2026-12-20 2048 frames, 8.3 ms
+// behind a real SID in the other socket. The status line's "min" (the lowest fill in each
+// second) showed the stalls need far less: during Coffee Bunker, La Mer, Wonderland XII Digi
+// and 8 Speed Thingy, with the console read, dips of 15-30 frames, at most 130 (0.5 ms). So
+// 512 (2.1 ms; measured 2.13 ms behind the U64's 8580), no resyncs during play. A C64 reset
+// drains it whatever the size (no bus clock): more resyncs then, in the silence.
 constexpr uint32_t AUDIO_RING_SIZE = 4096;
-constexpr uint32_t AUDIO_TARGET = AUDIO_RING_SIZE / 2;
-alignas(AUDIO_RING_SIZE * 2) uint16_t audioRing[AUDIO_RING_SIZE];
+#ifndef PICOSID_AUDIO_TARGET
+#define PICOSID_AUDIO_TARGET 512
+#endif
+constexpr uint32_t AUDIO_TARGET = PICOSID_AUDIO_TARGET;
+static_assert(AUDIO_TARGET >= 64 && AUDIO_TARGET <= AUDIO_RING_SIZE - 64, "audio target");
+static_assert(AUDIO_RING_ADDR % (AUDIO_RING_SIZE * 2) == 0, "the audio ring's alignment");
+static_assert(AUDIO_RING_ADDR + AUDIO_RING_SIZE * 2 == 0x20080000u, "the rings end RAM");
+#define audioRing (*reinterpret_cast<uint16_t (*)[AUDIO_RING_SIZE]>(AUDIO_RING_ADDR))
 uint audioDma;
 bool audioDmaOn;                        // set once the audio DMA runs
 
@@ -1243,7 +1272,7 @@ extern "C" void tracePanic(const char* fmt, ...)
     const struct mallinfo m = mallinfo();
     printf("\n# heap: arena %lu, in use %lu, free %lu, sbrk room %lu\n", (unsigned long)m.arena,
            (unsigned long)m.uordblks, (unsigned long)m.fordblks,
-           (unsigned long)(0x20080000u - reinterpret_cast<uintptr_t>(&__end__) - m.arena));
+           (unsigned long)(reinterpret_cast<uintptr_t>(&__HeapLimit) - reinterpret_cast<uintptr_t>(&__end__) - m.arena));
     for (;;)
         tracePump();
 }
@@ -1269,7 +1298,7 @@ void buildProgress()
         const struct mallinfo m = mallinfo();
         printf("# build heap: arena %lu, in use %lu, free %lu, sbrk room %lu\n",
                (unsigned long)m.arena, (unsigned long)m.uordblks, (unsigned long)m.fordblks,
-               (unsigned long)(0x20080000u - reinterpret_cast<uintptr_t>(&__end__) - m.arena));
+               (unsigned long)(reinterpret_cast<uintptr_t>(&__HeapLimit) - reinterpret_cast<uintptr_t>(&__end__) - m.arena));
     }
 #endif
 }
@@ -1393,9 +1422,21 @@ void selfTest()
         core0.init(&sink, pfOscDAC, pfEnvDAC, (*waves)[0], testPulldowns, rateDiv());
     core0.regs = nullptr;               // the C64 keeps reading the file it had
     core0.reset();
+    core0.pv.approx = approxForce;
     ringWaitCycles = 0;
 #ifdef PV_TIMING
     pv_t_pre = pv_t_wave = pv_t_env = 0;
+    pv_t_fall = pv_n_sync = pv_n_ring0 = 0;
+    memset(pv_t_w, 0, sizeof pv_t_w);
+    memset(pv_t_e, 0, sizeof pv_t_e);
+    memset(pv_n_path, 0, sizeof pv_n_path);
+    memset(pv_n_branch, 0, sizeof pv_n_branch);
+    memset(pv_n_runcalc, 0, sizeof pv_n_runcalc);
+    memset(pv_n_runlen, 0, sizeof pv_n_runlen);
+    memset(pv_t_cat, 0, sizeof pv_t_cat);
+    memset(pv_t_runcalc, 0, sizeof pv_t_runcalc);
+    memset(pv_t_ecat, 0, sizeof pv_t_ecat);
+    memset(pv_n_ecat, 0, sizeof pv_n_ecat);
     picosid::sp_t_clock3 = picosid::sp_t_after3 = picosid::sp_t_one = picosid::sp_t_write = 0;
     picosid::sp_n_clock3 = picosid::sp_n_one = picosid::sp_n_write = 0;
     picosid::sp_t_frame = picosid::sp_n_frame = 0;
@@ -1414,6 +1455,7 @@ void selfTest()
     // the profile in use again (the bus restarts with fresh voices, as after a reset)
     core0.init(&sink, builtOsc, builtEnv, (*waves)[0], pulldowns, rateDiv(), !active8580);
     core0.regs = &sidRegs;
+    core0.pv.approx = approxForce;
 #endif
 }
 
@@ -1482,6 +1524,13 @@ void __not_in_flash_func(core0Loop)()
             const uint32_t lag = (wr - rd) & BUS_RING_MASK;
             if (lag > busLagMax)
                 busLagMax = lag;
+            if (lag > OVERLOAD_ON && !core0.pv.approx)
+            {
+                core0.pv.approx = 1;
+                overloads++;
+            }
+            else if (lag < OVERLOAD_OFF && !approxForce)
+                core0.pv.approx = 0;
         }
         const uint32_t w = busRing[rd];
         rd = (rd + 1) & BUS_RING_MASK;
@@ -2005,6 +2054,7 @@ void core1Main()
     bool audioLocked = false;           // audioPeriod measured at least once
     uint32_t audioMisses = 0;           // seconds in a row far from audioPeriod
     int32_t audioFillAvg = int32_t(AUDIO_TARGET) << 8;     // the ring's fill, smoothed (x256)
+    uint32_t audioFillMin = AUDIO_RING_SIZE;                // the lowest fill this second
     auto audioRead = [] {
         return static_cast<uint32_t>((dma_hw->ch[audioDma].read_addr -
                                       reinterpret_cast<uintptr_t>(audioRing)) >> 1);
@@ -2097,7 +2147,7 @@ void core1Main()
             const struct mallinfo m = mallinfo();
             printf("# switch to %d: arena %lu, in use %lu, free %lu, sbrk room %lu\n", profile,
                    (unsigned long)m.arena, (unsigned long)m.uordblks, (unsigned long)m.fordblks,
-                   (unsigned long)(0x20080000u - reinterpret_cast<uintptr_t>(&__end__) - m.arena));
+                   (unsigned long)(reinterpret_cast<uintptr_t>(&__HeapLimit) - reinterpret_cast<uintptr_t>(&__end__) - m.arena));
             tracePump();
         }
 #endif
@@ -2183,6 +2233,10 @@ void core1Main()
                     int32_t level = dc + d;
                     level = level < 0 ? 0 : (level > 65535 ? 65535 : level);
                     audioLast = static_cast<uint16_t>((static_cast<uint32_t>(level) * (PWM_WRAP + 1)) >> 16);
+                    // the fill just before this level: right after a stall, its lowest
+                    const uint32_t fillNow = (audioWrite - audioRead()) & (AUDIO_RING_SIZE - 1);
+                    if (fillNow < audioFillMin)
+                        audioFillMin = fillNow;
                     audioRing[audioWrite++ & (AUDIO_RING_SIZE - 1)] = audioLast;
                 }
                 frames++;
@@ -2282,6 +2336,37 @@ void core1Main()
                            picosid::sp_n_write ? double(picosid::sp_t_write) / picosid::sp_n_write : 0.,
                            testWaitCycles / c, picosid::sp_t_frame / c,
                            picosid::sp_n_frame ? double(picosid::sp_t_frame) / picosid::sp_n_frame : 0.);
+                    printf("# whole-batch fallback %.1f per SID cycle (%lu for a sync, %lu for ring0, %.0f each); "
+                           "oscillators v1/v2/v3 %.1f/%.1f/%.1f, envelopes %.1f/%.1f/%.1f\n",
+                           pv_t_fall / c, (unsigned long)pv_n_sync, (unsigned long)pv_n_ring0,
+                           (pv_n_sync + pv_n_ring0) ? double(pv_t_fall) / (pv_n_sync + pv_n_ring0) : 0.,
+                           pv_t_w[0] / c, pv_t_w[1] / c, pv_t_w[2] / c, pv_t_e[0] / c, pv_t_e[1] / c, pv_t_e[2] / c);
+                    const double b = picosid::sp_n_clock3 ? double(picosid::sp_n_clock3) : 1.;
+                    printf("# slow batches per voice (osc exact / env exact / env frozen / osc shift), of %lu:", (unsigned long)picosid::sp_n_clock3);
+                    for (int i = 0; i < 3; i++)
+                        printf(" v%d %.1f/%.1f/%.1f/%.1f%%", i + 1, 100. * pv_n_path[i][0] / b, 100. * pv_n_path[i][1] / b,
+                               100. * pv_n_path[i][2] / b, 100. * pv_n_path[i][3] / b);
+                    printf("\n");
+                    for (int i = 0; i < 3; i++)
+                        printf("# v%d fast branches plain/pulldown/test/general %.1f/%.1f/%.1f/%.1f%%, run computed in %.1f%% of batches, runs 0-2/3-8/9-29/30+: %lu/%lu/%lu/%lu\n",
+                               i + 1, 100. * pv_n_branch[i][0] / b, 100. * pv_n_branch[i][1] / b, 100. * pv_n_branch[i][2] / b,
+                               100. * pv_n_branch[i][3] / b, 100. * pv_n_runcalc[i] / b, (unsigned long)pv_n_runlen[i][0],
+                               (unsigned long)pv_n_runlen[i][1], (unsigned long)pv_n_runlen[i][2], (unsigned long)pv_n_runlen[i][3]);
+                    for (int i = 0; i < 3; i++)
+                    {
+                        const uint32_t* t = pv_t_cat[i];
+                        const uint32_t nf[4] = { pv_n_branch[i][0], pv_n_branch[i][1], pv_n_branch[i][2], pv_n_branch[i][3] };
+                        printf("# v%d per SID cycle: plain %.1f, pulldown %.1f, test %.1f, general %.1f, shift %.1f, exact %.1f, run calc %.1f; per batch: %.0f/%.0f/%.0f/%.0f/%.0f/%.0f/%.0f\n",
+                               i + 1, t[0] / c, t[1] / c, t[2] / c, t[3] / c, t[4] / c, t[5] / c, pv_t_runcalc[i] / c,
+                               nf[0] ? double(t[0]) / nf[0] : 0., nf[1] ? double(t[1]) / nf[1] : 0., nf[2] ? double(t[2]) / nf[2] : 0.,
+                               nf[3] ? double(t[3]) / nf[3] : 0., pv_n_path[i][3] ? double(t[4]) / pv_n_path[i][3] : 0.,
+                               pv_n_path[i][0] ? double(t[5]) / pv_n_path[i][0] : 0., pv_n_runcalc[i] ? double(pv_t_runcalc[i]) / pv_n_runcalc[i] : 0.);
+                    }
+                    for (int i = 0; i < 3; i++)
+                        printf("# v%d envelope per batch: fast %.0f (%.1f%%), frozen %.0f (%.1f%%), exact %.0f (%.1f%%)\n", i + 1,
+                               pv_n_ecat[i][0] ? double(pv_t_ecat[i][0]) / pv_n_ecat[i][0] : 0., 100. * pv_n_ecat[i][0] / b,
+                               pv_n_ecat[i][1] ? double(pv_t_ecat[i][1]) / pv_n_ecat[i][1] : 0., 100. * pv_n_ecat[i][1] / b,
+                               pv_n_ecat[i][2] ? double(pv_t_ecat[i][2]) / pv_n_ecat[i][2] : 0., 100. * pv_n_ecat[i][2] / b);
                 }
 #endif
                 break;
@@ -2659,6 +2744,12 @@ void core1Main()
             printf("# voices muted: %s%s%s\n", (voiceMute & 1) ? "1 " : "", (voiceMute & 2) ? "2 " : "",
                    (voiceMute & 4) ? "3" : "");
         }
+        if (key == 'O')
+        {
+            approxForce = !approxForce;
+            core0.pv.approx = approxForce;      // racy with core 0: a test switch only
+            printf("# overload rule: %s\n", approxForce ? "always on (O again: automatic)" : "automatic");
+        }
         // the self-test of the active chip: a 6581 profile's on the reference profile (its
         // average pulldowns: every 6581 profile's, the same table), an 8580's on itself
 #if PICOSID_LEAN
@@ -2728,19 +2819,20 @@ void core1Main()
             const uint32_t busyPermille = idleDelta >= spanDelta ? 0 :
                 1000u - static_cast<uint32_t>(uint64_t(idleDelta) * 1000u / spanDelta);
             printf("# %lu frames/s, core 0 busy %lu.%lu%%, dropped %lu, PIO stalls %lu, bus lag max "
-                   "%lu/1024, core 0 waits %lu, ring max %lu, resyncs %lu, audio fill %lu, PWM "
-                   "period %lu.%03lu, audio resyncs %lu, out %lu-%lu dc %ld\n",
+                   "%lu/1024, core 0 waits %lu, ring max %lu, resyncs %lu, audio fill %lu (min %lu), PWM "
+                   "period %lu.%03lu, audio resyncs %lu, out %lu-%lu dc %ld, overloads %lu\n",
                    (unsigned long)(frames - lastFrames), (unsigned long)(busyPermille / 10),
                    (unsigned long)(busyPermille % 10), (unsigned long)(dropped - lastDropped),
                    (unsigned long)(stalls - lastStalls), (unsigned long)busLagMax,
                    (unsigned long)(waits - lastWaits), (unsigned long)sink.maxFill,
                    (unsigned long)resyncs,
                    (unsigned long)((audioWrite - audioRead()) & (AUDIO_RING_SIZE - 1)),
-                   (unsigned long)(audioPeriod >> 16),
+                   (unsigned long)audioFillMin, (unsigned long)(audioPeriod >> 16),
                    (unsigned long)(((audioPeriod & 0xffff) * 1000u) >> 16), (unsigned long)audioResyncs,
-                   (unsigned long)outMin, (unsigned long)outMax, (long)(audioDc >> 8));
+                   (unsigned long)outMin, (unsigned long)outMax, (long)(audioDc >> 8), (unsigned long)overloads);
             outMin = 65535;
             outMax = 0;
+            audioFillMin = AUDIO_RING_SIZE;
             lastFrames = frames;
             lastIdle = idle;
             lastStatusT = t;

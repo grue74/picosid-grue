@@ -23,8 +23,10 @@ Free software under the GNU GPL v2 or later (see `COPYING`), as residfp is.
 ## Status
 
 Plays on a real C64 (tested in an Ultimate 64 Elite-II's socket and a C128). The paddles
-(POT lines) work. The firmware updates from the C64 (from 0.3). Open work: the 1541 Ultimate menu support (a spec exists), and checks against more real
-chip recordings. See [docs/next-steps.md](docs/next-steps.md).
+(POT lines) work. The firmware updates from the C64 (from 0.3). All of HVSC was run
+through the voice emulation to find the tunes that overload the board
+([docs/hvsc-scan2.md](docs/hvsc-scan2.md)). Open work: the 1541 Ultimate menu support (a
+spec exists), and checks against more real chip recordings. See [docs/next-steps.md](docs/next-steps.md).
 
 ## Using it
 

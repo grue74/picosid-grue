@@ -60,6 +60,28 @@ typedef struct pv_voice
 
     /* --- pv_clock3: how many more cycles each part may take the fast path (0: unknown) --- */
     uint32_t waveRun, envRun;
+    /* a frozen envelope on the fast path without its rate matches (envSleep: valid while
+     * pv_sid.lazyMask has this voice's bit): the cycle count and the LFSR when it started */
+    uint32_t lazyAt;
+    uint16_t lazyLfsr;
+    /* a moving envelope asleep too (envStep, stepDir != 0): its counter steps by stepDir in
+     * cycle stepAt, then every stepEvery cycles, stepsLeft more times; after a step the
+     * LFSR is stepLfsr and the exponential counter 0 (lazyAt and lazyLfsr move there) */
+    uint32_t stepAt, stepEvery;
+    uint16_t stepsLeft;
+    int8_t stepDir;
+    uint8_t stepLfsr;
+
+    /* --- the overload rule: the envelope as the exact code has it after a rate match's
+     * batch, before envApproxKeep took the step at once (valid while pv_sid.shadowMask
+     * has this voice's bit: until the next clock) --- */
+    struct
+    {
+        uint32_t expCounter, expPeriod, statePipeline, envPipeline, expPipeline;
+        uint16_t lfsr;
+        uint8_t counter, counterEnabled, resetLfsr, nextState;
+    } shadow;
+    const struct pv_voice *ringSrc;     /* the voice ring modulation reads (pv_init) */
 } pv_voice;
 
 typedef struct pv_sid
@@ -67,6 +89,12 @@ typedef struct pv_sid
     pv_voice v[3];
     int32_t nextVoiceSync;          /* cycles until the next hard sync check */
     uint8_t is6581;
+    /* 1: core 0 is behind the bus; the envelopes take their counter steps without the
+     * pipeline delays (envApprox3: not bit-exact, the LFSR and the rates stay exact) */
+    uint8_t approx;
+    uint8_t shadowMask;             /* a bit per voice: its shadow is valid (envApproxKeep) */
+    uint8_t lazyMask;               /* a bit per voice: its envelope sleeps (envSleep) */
+    uint32_t cycles;                /* cycles clocked (envSleep's clock; wraps) */
     const int16_t *waveTables;      /* [4][4096] */
     const int16_t *pulldownTables;  /* [5][4096] */
 } pv_sid;
