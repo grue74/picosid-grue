@@ -4,7 +4,7 @@ The second scan of all of HVSC (86,478 songs, BASIC tunes left out), with
 `firmware/tools/hvscscan2.py`. What's new against the first (`hvsc-load.md`):
 
 - **Both chip models** for every song (pvcheck as the 6581 and as the 8580), each against
-  residfp every cycle.
+  residfp-grue every cycle.
 - **A cost model calibrated on the board** (d3c975a's benches: YeyuyS 247.8, and 270.9
   without waveRing0; Sledged 246.9; Warped Speeds 271.4), from pvcheck's per-window counts.
   The first scan's estimate missed YeyuyS: it counted a batch run cycle by cycle as a
@@ -32,7 +32,7 @@ song. vsid runs on x64's CPU core, not x64sc's. 44 jobs on the PC: pass 1 took 4
 
 The 300 heaviest songs by either model's worst second, and every song that went over
 budget, fell behind, ran more than 1% of its cycles in whole-batch fallbacks or differed
-from residfp (`scan2pick.py`: 541 songs), again for 180 s: later parts of a tune (Warped
+from residfp-grue (`scan2pick.py`: 541 songs), again for 180 s: later parts of a tune (Warped
 Speeds' heaviest part is at 16-18 s, Kanke Lakritsnapp's at 156-176 s). Pass 2 ran on the
 night's fixed firmware (6ec6ac7), pass 2b on dc27aec.
 
@@ -45,7 +45,7 @@ Files: `hvsc-scan2/pass1.csv.gz` (every song, 30 s), `hvsc-scan2/pass2b.csv` (th
 16 of Rayden's 2SID tunes write only the second SID in their third song, the rest never
 start in vsid (Bumble Bee, Cosmic Convoy, Karate Champ and a few others).
 
-**Exact:** every song matched residfp on both models, every cycle (86,391 x 2 in pass 1,
+**Exact:** every song matched residfp-grue on both models, every cycle (86,391 x 2 in pass 1,
 541 x 2 at 180 s in passes 2 and 2b).
 
 ### The load

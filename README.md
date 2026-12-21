@@ -6,12 +6,12 @@ Commodore 64. It runs a reduced version of residfp-grue's 6581/8580 model on the
 itself, filter distortion included, with **39 chip profiles**: measured real chips, each a
 filter of its own, and averages of them.
 
-Free software under the GNU GPL v2 or later (see `COPYING`), as residfp is.
+Free software under the GNU GPL v2 or later (see `COPYING`), as residfp-grue is.
 
 ## What it does
 
-- **Voices:** residfp's voices (waveforms, combined waveforms, envelopes, ring modulation,
-  sync): they sound identical to residfp.
+- **Voices:** residfp-grue's voices (waveforms, combined waveforms, envelopes, ring modulation,
+  sync): they sound identical to residfp-grue.
 - **Filter:** residfp-grue's 6581 filter (with its distortion) and its 8580 filter, in
   fixed point at a quarter of the SID clock, built on the board from the chosen profile.
 - **Profiles:** 28 6581 and 11 8580 profiles (averages included: all the 6581s, their dark,
@@ -67,7 +67,7 @@ sources the firmware needs (the profile tables, the self-test dump and its hashe
 `firmware/picosid/gen`; the host tools regenerate them.
 
 - `firmware/picosid`: the firmware.
-- `firmware/host`: PC tools: the reference renders, the checks against residfp, and the
+- `firmware/host`: PC tools: the reference renders, the checks against residfp-grue, and the
   generators for the firmware's tables and self-test data (`pfexport`, `pfbuild`,
   `pipecheck`; see the comment at the top of `firmware/picosid/CMakeLists.txt`).
 - `firmware/tools`: `picoconf.asm` and `picoflash.asm` (64tass), `mkupdate.py` (the update
@@ -89,7 +89,8 @@ The chip profiles come from recordings of real SID chips. Thanks to **Trurl** an
 for the hard work of recording their SIDs, which became most of the profiles here (each
 profile carries the name of whoever recorded the chip), and to grue for the rest.
 
-residfp: Dag Lem, Antti Lankila, Leandro Nini and others (see `residfp/AUTHORS`).
+residfp-grue builds on residfp by Dag Lem, Antti Lankila, Leandro Nini and others (see
+`residfp/AUTHORS`).
 
 ## Record your SID
 
