@@ -3,6 +3,10 @@
  *
  * Copyright 2026 Jarkko Lehti. Based on reSIDfp's filter model (Dag Lem, Antti Lankila,
  * Leandro Nini) and residfp-grue. GPL v2 or later.
+ *
+ * Reduced and sped up the same way as the 6581's (pfilter6581.c, "WHY IT IS SHAPED THIS
+ * WAY"): 1K-entry tables with linear interpolation, integers per step, the board's step
+ * once per frame in scratch X.
  */
 
 #include "pfilter8580.h"
@@ -24,6 +28,11 @@
 #endif
 
 /* as pfilter6581.c: summer (2..6 inputs) and mixer (0..7 inputs) table offsets */
+#if PF_AVGIDX
+static const int32_t summerOffset8580[7] = { 0, 0, 0, PF_N, 2 * PF_N, 3 * PF_N, 4 * PF_N };
+static const int32_t mixerOffset8580[8] = {
+    0, 2, 2 + PF_N, 2 + 2 * PF_N, 2 + 3 * PF_N, 2 + 4 * PF_N, 2 + 5 * PF_N, 2 + 6 * PF_N };
+#else
 static const int32_t summerOffset8580[7] = {
     0, 0, 0,
     2 * (PF_N - 1) + 1,
@@ -41,6 +50,7 @@ static const int32_t mixerOffset8580[8] = {
     2 + 15 * (PF_N - 1) + 5,
     2 + 21 * (PF_N - 1) + 6,
 };
+#endif
 
 PF_INLINE int32_t clamp16(int32_t x)
 {
@@ -59,6 +69,22 @@ PF_INLINE int32_t lerp16(const uint16_t *t, int32_t i)
     const int32_t fr = i & ((1 << PF_SHIFT) - 1);
     const int32_t a = t[k];
     return a + (((t[k + 1] - a) * fr + (1 << (PF_SHIFT - 1))) >> PF_SHIFT);
+}
+
+/* a summer or mixer table with n inputs at index i (the sum of the inputs) */
+PF_INLINE int32_t lerpN(const uint16_t *t, int32_t i, int n)
+{
+#if PF_AVGIDX
+    if (n <= 1)
+        return n == 0 ? t[0] : lerp16(t, i);
+    const int32_t step = n << PF_SHIFT;
+    const int32_t k = i / step, fr = i - k * step;
+    const int32_t a = t[k];
+    return a + ((t[k + 1] - a) * fr + step / 2) / step;
+#else
+    (void)n;
+    return lerp16(t, i);
+#endif
 }
 
 /* x >> s, rounded to nearest (ties up) */
@@ -209,7 +235,7 @@ PF_FAST_SUM uint16_t pf8580_clock_sum(pf8580 *f, const int32_t wsum[3], const ui
         Vsum += rshr64(excess * f->kExcess * nr, 27);
 
     /* the filter */
-    f->Vhp = lerp16(f->summer, clampTop(Vsum, f->sumTop));
+    f->Vhp = lerpN(f->summer, clampTop(Vsum, f->sumTop), (f->sumTop + 1) >> 16);
     f->Vbp = solve(p, &f->hp, f->Vhp, f->nDac, p->capHp);
     f->Vlp = solve(p, &f->bp, f->Vbp, f->nDac, p->capBp);
 
@@ -250,7 +276,7 @@ PF_FAST_SUM uint16_t pf8580_clock_sum(pf8580 *f, const int32_t wsum[3], const ui
     }
 
     /* the mixer op-amp, the volume, the sample level */
-    int32_t out = lerp16(f->volume, lerp16(f->mixer, Vmix));
+    int32_t out = lerp16(f->volume, lerpN(f->mixer, Vmix, (f->mixTop + 1) >> 16));
     if (p->volumeDC)
     {
         out += p->volumeDC * f->vol;

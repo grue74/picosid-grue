@@ -3,6 +3,31 @@
  *
  * Copyright 2026 Jarkko Lehti. Based on reSIDfp's filter model (Dag Lem, Antti Lankila,
  * Leandro Nini) and residfp-grue. GPL v2 or later.
+ *
+ * WHY IT IS SHAPED THIS WAY
+ *
+ * residfp's filter needs 6-7 MB of tables and floating-point solving per cycle; the board
+ * has 520 KB of RAM and one core for the filter. What was dropped or changed was chosen by
+ * listening tests against the full model (docs/next-steps.md, section B):
+ *  - Tables of 1K entries with linear interpolation instead of 64K: inaudible.
+ *  - No op-amp load, and the gate voltage from a per-profile table instead of a solver:
+ *    inaudible, as long as the chip's threshold offset stays in (it does: the table is
+ *    built from the shifted Vddt, so it costs nothing per cycle).
+ *  - Kept, because removing them is clearly audible: the summer's input spread (the
+ *    distortion; exact integer math here, no divisions, one square root) and the full
+ *    profile data.
+ * And for speed:
+ *  - Integers only per cycle, written so that each line maps to one hardware operation
+ *    (meant as the reference for an FPGA version, which is parked: the tables don't fit
+ *    the U2+'s block RAM, docs/next-steps.md section D).
+ *  - The square roots of the spreads use the FPU on the board (PF_FPU_SQRT,
+ *    pfilter6581_fpu.c): VSQRT and a fix-up give the exact integer root. The first bench
+ *    took the whole step from 1643 to 905 CPU cycles per SID cycle that way.
+ *  - The board runs the filter once per frame of rateDiv SID cycles, on the voices summed
+ *    over the frame (pf6581_clock_sum): the envelope and the 1/rateDiv of the average are
+ *    one factor per envelope value (kVoiceE, kMixE), so a voice costs one multiply.
+ *  - The per-cycle code goes where PF_FAST puts it: on the board scratch X, core 1's own
+ *    RAM bank, so its instruction fetches never wait behind the table reads.
  */
 
 #include "pfilter6581.h"
@@ -25,6 +50,11 @@
 #endif
 
 /* Offsets of the summer (2..6 inputs) and mixer (0..7 inputs) tables */
+#if PF_AVGIDX
+static const int32_t summerOffset[7] = { 0, 0, 0, PF_N, 2 * PF_N, 3 * PF_N, 4 * PF_N };
+static const int32_t mixerOffset[8] = {
+    0, 2, 2 + PF_N, 2 + 2 * PF_N, 2 + 3 * PF_N, 2 + 4 * PF_N, 2 + 5 * PF_N, 2 + 6 * PF_N };
+#else
 static const int32_t summerOffset[7] = {
     0, 0,                                       /* (no 0 or 1 input summer) */
     0,
@@ -43,6 +73,7 @@ static const int32_t mixerOffset[8] = {
     2 + 15 * (PF_N - 1) + 5,
     2 + 21 * (PF_N - 1) + 6,
 };
+#endif
 
 static inline int32_t clamp16(int32_t x)
 {
@@ -57,6 +88,22 @@ static inline int32_t lerp16(const uint16_t *t, int32_t i)
     const int32_t f = i & ((1 << PF_SHIFT) - 1);
     const int32_t a = t[k];
     return a + (((t[k + 1] - a) * f + (1 << (PF_SHIFT - 1))) >> PF_SHIFT);
+}
+
+/* a summer or mixer table with n inputs at index i (the sum of the inputs) */
+static inline int32_t lerpN(const uint16_t *t, int32_t i, int n)
+{
+#if PF_AVGIDX
+    if (n <= 1)
+        return n == 0 ? t[0] : lerp16(t, i);
+    const int32_t step = n << PF_SHIFT;
+    const int32_t k = i / step, fr = i - k * step;
+    const int32_t a = t[k];
+    return a + ((t[k + 1] - a) * fr + step / 2) / step;
+#else
+    (void)n;
+    return lerp16(t, i);
+#endif
 }
 
 static inline int32_t lerp32(const int32_t *t, int32_t i)
@@ -303,7 +350,7 @@ PF_INLINE uint16_t step(pf6581 *f, const int32_t v[3], const uint8_t env[3], con
     }
 
     /* the filter */
-    f->Vhp = lerp16(f->summer, sum);
+    f->Vhp = lerpN(f->summer, sum, f->nSum);
     f->Vbp = solve(p, &f->hp, f->Vhp, f->vwTerm, p->capHp);
     f->Vlp = solve(p, &f->bp, f->Vbp, f->vwTerm, p->capBp);
 
@@ -330,7 +377,7 @@ PF_INLINE uint16_t step(pf6581 *f, const int32_t v[3], const uint8_t env[3], con
     }
 
     /* the mixer op-amp, then the volume */
-    return (uint16_t)lerp16(f->vol, lerp16(f->mixer, mix));
+    return (uint16_t)lerp16(f->vol, lerpN(f->mixer, mix, f->nMix));
 #undef PF_VIN
 }
 

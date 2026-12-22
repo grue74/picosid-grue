@@ -1088,6 +1088,39 @@ The U64's audio stream, compared with refrender renders of vsid dumps of the sam
 3. VHDL from the reduced C model, with a GHDL testbench (bit-exact against C).
 4. A U2+ "SID lab" build (second drive and others dropped).
 
+**Parked 2026-12-21: the filter's tables don't fit the U2+.** The study below (the same day)
+found ~16 free M9K against 19 for the coarsest table set (512-step, at the edge of audible)
+and 30-53 for one that sounds like the board; the user called it a dead end. Logic and
+multipliers would fit: what could revive it is a model without the large tables (the curves
+computed, e.g. fitted per piece), which would be a new model to verify first. The plan was:
+the filter first, inside UltiSID (its voices kept), later a whole SID of our own (so GPL is
+fine), the second drive dropped for room. The empty branch `feat/u2p-filter` was deleted.
+
+- **The stock U2+ (Cyclone IV EP4CE22, the Dec 7 master fit):** 21,946 / 22,320 LEs (98%),
+  56 / 66 M9K, 16 / 132 9-bit multipliers, 62.5 MHz. UltiSID (stereo, 8 voices): 2,093 LEs,
+  13 M9K, 10 multipliers; each of its two filters ~255 LEs and 2 M9K. The second drive:
+  ~3,390 LEs, 2 M9K.
+- **Logic fits**, **block RAM doesn't.** About 16 M9K would be free (10 + UltiSID's two
+  filter RAMs 4 + the drive 2). The swap is `mult_acc` + `sid_filter` + `sid_mixer`: the
+  model needs every voice separately (the spreads' sum of squares, the voice DC by envelope).
+- **Coarser tables, measured** (`firmware/host/fpgatables.sh`, screen in
+  `out/fpgatab/screen.txt`; 4 profiles x 7 tunes; LSD vs the full model, the yardstick
+  "summer spread off" is 1.0-6 dB): -DPF_SHIFT=n builds the fixed filter with every 2^n-th
+  entry, -DPF_AVGIDX=1 indexes the summer and mixer tables by the average (sum / n: one
+  table of PF_N entries per input count, a multiply by 1/n in the FPGA).
+  - 128-step (n 7): the same as the board's 64-step (LSD <= 0.4).
+  - 256-step: <= 0.5, but 1.0 on R4AR 3488 with filter_4mat (heavy drive).
+  - 512-step: up to 0.9, and 1.8 on that one.
+  - **Average indexing costs nothing** (within 0.1 dB of the sum-indexed variant at every
+    step), so the remaining error is in the other tables (resonance, volume, op-amp, VCR).
+  - M9K for one table set (shared by both SIDs if they use one profile;
+    `firmware/host/fpgam9k.py`): 172 as on the board, 53 at 128-step + average, 30 at 256-step + average, 19
+    at 512-step + average. The resonance and volume tables (16 each) are then most of it.
+  - Not yet tried: the small tables (op-amp, VCR) at full resolution and only the large
+    ones coarse; only the current resonance and volume tables in block RAM, reloaded on a
+    write; dropping more of the U2+ (tape, sampler, ACIA: 8 M9K).
+- The board firmware is unchanged by these options (the lean build is byte-identical).
+
 ## Open (2026-12-18, at the board)
 
 - **The chip switch works on the board (2026-12-18).** The cause: residfp's own `SID`

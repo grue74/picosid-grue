@@ -126,6 +126,31 @@ struct PicosidExport
         };
         for (int k = 0; k < PF_N; k++)
             p.opampRev[k] = c.getOpampRev(slot(k, 1 << 16));
+#if PF_AVGIDX
+        static_assert(SAMPLED_SHIFT == 0, "a host experiment: needs the full tables");
+        auto sampleAvg = [&](uint16_t* dst, const uint16_t* src, int n) {
+            for (int k = 0; k < PF_N; k++)
+            {
+                const int i = k * (n << PF_SHIFT);
+                dst[k] = src[i < (n << 16) ? i : (n << 16) - 1];
+            }
+        };
+        {
+            int src = 0;
+            for (int n = 2; n <= 6; n++)
+            {
+                sampleAvg(p.summer + (n - 2) * PF_N, c.summer + src, n);
+                src += sampledLen(n << 16);
+            }
+            p.mixer[0] = p.mixer[1] = c.mixer[0];
+            src = 1;
+            for (int n = 1; n <= 7; n++)
+            {
+                sampleAvg(p.mixer + 2 + (n - 1) * PF_N, c.mixer + src, n);
+                src += sampledLen(n << 16);
+            }
+        }
+#else
         {
             int src = 0, dst = 0;
             for (int n = 2; n <= 6; n++)
@@ -144,6 +169,7 @@ struct PicosidExport
                 dst += (n << (16 - PF_SHIFT)) + 1;
             }
         }
+#endif
         for (int r = 0; r < 16; r++)
         {
             sample(p.resonance[r], c.resonance + r * sampledLen(1 << 16), 1 << 16);

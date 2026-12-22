@@ -1,23 +1,62 @@
-// picosid: the first sound firmware for the PD-SID. The voices (pvoice) on core 0, the
-// fixed-point 6581 filter (pfilter6581) on core 1, PWM audio on GPIO 26.
+// picosid: alternative firmware for the PD-SID (RP2350 at 300 MHz). It sounds like a SID:
+// the voices are residfp-grue's, cycle-exact (core/pvoice.c), the filter is residfp-grue's
+// 6581 or 8580 model in fixed point, with the distortion and per-chip profiles
+// (core/pfilter6581.c, pfilter8580.c). PWM audio on GPIO 26.
 //
-// - PIO0 samples all GPIOs once in every Φ2 cycle, ~330 ns after Φ2 rises (as buscap).
-// - Core 0 (interrupts off) reads one word per Φ2 cycle, applies the writes at their cycle,
-//   and clocks the voices: 3 cycles at a time (pv_clock3) where no write falls between,
-//   else one by one. Each 3-cycle frame (the voices' Q15 sums and the envelopes) goes to
-//   core 1 through a ring in RAM, with the filter's register writes in between.
-// - Core 1 runs the filter once per frame and puts the PWM level into the audio ring; a DMA
-//   paced by the PWM's wrap takes one level per PWM period, so the output is evenly timed
-//   however core 1's work bunches up (USB, a heavy frame). The PWM period follows the bus:
-//   CPU cycles per frame, measured each second, dithered between two TOP values, with a
-//   slow trim that holds the ring half full. It also does USB (status lines; key t: the self-test).
-// - Reads: PIO1 answers them from a 32-byte register file (core/sidregs.h) by DMA, without
-//   the CPU; core 0 keeps the file current (the bus value and its fading, OSC3/ENV3 after
-//   each bus word). POTX/POTY read $FF (no paddles) until the pots are measured.
+// HOW THE WORK IS SPLIT, AND WHY
 //
-// The self-test (key t, without the C64): core 0 takes its bus words from the test dump
-// instead of the PIO, as fast as it can. The filter's outputs must hash to the host's
-// (firmware/host/pfexport), and the speed shows the margin over a real C64.
+// A SID cycle is ~1 us, and at 300 MHz that is ~304 CPU cycles per core. The voices alone
+// need most of one core and the filter most of the other, so:
+//
+// - Core 0, interrupts off: the bus and the voices.
+//   - PIO0 samples the bus once per Φ2 cycle (core/buspio.h) but pushes one word per SID
+//     access or per 32 idle cycles, with the idle count packed in: core 0 reads ~32 words
+//     per 1000 cycles instead of 1000. A DMA copies the words into a 1024-word ring
+//     (busRing), so a player's burst of writes never overflows the PIO's 8-word FIFO while
+//     core 0 is busy.
+//   - core/sidpipe.h applies each write at its cycle and clocks the voices 3 cycles at a
+//     time (pv_clock3), single cycles only up to a write. Every rateDiv cycles it hands
+//     core 1 a frame: the voices' waveform sums, integers only (core 1 applies the
+//     envelopes once per frame), and the filter's register writes in order.
+//   - The frame ring (core/framering.h) never makes core 0 wait: if core 1 falls behind,
+//     frames are dropped (a gap in the sound) rather than C64 writes.
+//   - If core 0 itself falls behind the bus (OVERLOAD_ON words), the voices' overload rule
+//     makes the envelopes cheaper until it has caught up (core/pvoice.c, at its top).
+//   - It keeps the register file the reads are served from current (core/sidregs.h), and
+//     takes the configuration protocol and the firmware update on $D41D-$D41F
+//     (core/sidconfig.h, core/fwupdate.h).
+// - Reads cost no CPU: PIO1 and three chained DMA channels answer them from a 32-byte table
+//   (core/readpio.h). Core 0 runs up to ~30 us behind the bus, too late for a SID-model
+//   check that reads OSC3 a few cycles after a write, so core 1's interrupt serves those
+//   reads ahead of core 0 (core/fake3.h, fakeRun).
+// - Core 1: the filter, the audio and everything slow.
+//   - The filter runs once per frame (every rateDiv SID cycles, 4 in the release build) on
+//     the frame's averaged voices, which cancels most of what the lower rate would alias.
+//     Its per-step code is in scratch X, core 1's own RAM bank (CMakeLists.txt); the
+//     6581's square roots use the FPU (pfilter6581_fpu).
+//   - The output levels go into the audio ring; a DMA paced by the PWM's wrap takes one per
+//     PWM period, so the sound is evenly timed however core 1's work bunches up. The ring
+//     is held ~2 ms full (AUDIO_TARGET): the latency against a real SID. The PWM period
+//     follows the C64's clock, measured each second.
+//   - USB (the console and its status lines), the paddles (a PIO per POT line), the saved
+//     settings (core/settingslog.h), profile switches (the filter's tables are built on the
+//     board from a profile's ~35 numbers: ~1.2 s, muted) and the watchdog.
+// - Memory: the firmware runs from RAM (copy_to_ram), so the per-cycle code never waits on
+//   the flash (a cache miss, or a settings save's erase, which stops all flash reads while
+//   it lasts). Only code that runs with the sound off stays in flash: the profile builder
+//   (residfp's model) and the update's worker (ld/section_copy_to_ram_rodata.incl). Flash
+//   erases and programs pause the audio DMA (FlashGuard: they stall the DMA's writes, and
+//   with them the read answers). The two DMA rings sit at the top of RAM above the heap
+//   (their alignment would otherwise pad .bss by up to 8 KB).
+// - Updates go into the other of two flash slots and boot on trial: the C64 must confirm
+//   the new firmware within TRIAL_US, else the board goes back to the old one.
+//
+// Builds: the release ("lean", PICOSID_LEAN) leaves out the self-test and its data. The
+// full build adds the self-test (key t, without a C64): core 0 takes its bus words from a
+// recorded dump as fast as it can, the filter's outputs must hash to the PC's (host/
+// pipecheck, gen/pipe_expected.h), and the speed shows the margin over a real C64.
+//
+// The history and the measurements behind each choice: docs/next-steps.md.
 //
 // Copyright (C) 2026 Jarkko Lehti. GPL v2 or later.
 
@@ -1459,6 +1498,21 @@ void selfTest()
 #endif
 }
 
+// Core 0's whole life after the boot: interrupts off, never returns. Each pass takes one
+// packed bus word from the bus ring (the DMA fills it from the PIO) and hands it to the
+// pipe (core0.packed: the writes, the voices, the frames for core 1). Around that, only
+// what can't wait or is cheap:
+// - a profile switch's new voice tables, copied in small steps between bus words (the
+//   PIO's FIFO holds only 8 words; the ring gives slack, but not for a whole table);
+// - the overload rule, from how far the DMA is ahead (OVERLOAD_ON / OVERLOAD_OFF);
+// - every 1024 words: the watchdog's heartbeat, the firmware update's latest answer onto
+//   $D41D-$D41F (fwPoll), a self-test request and the PIO's stall flag (all but the last
+//   also while waiting for the bus);
+// - /RES held low: the voices reset once, the words dropped until it rises;
+// - the access log (key 'w'), only while it is on.
+// It runs from RAM and checks no more than this per word: at ~32 words per 1000 SID cycles
+// on an idle bus but a word every 7-24 cycles in a write burst, the loop itself must stay
+// cheap next to the voices.
 void __not_in_flash_func(core0Loop)()
 {
     save_and_disable_interrupts();

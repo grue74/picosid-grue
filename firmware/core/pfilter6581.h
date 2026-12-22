@@ -31,20 +31,33 @@
 extern "C" {
 #endif
 
-/* A 64K-entry table stored as every 64th entry, plus the last one (linear in between). */
+/* A 64K-entry table stored as every 64th entry, plus the last one (linear in between).
+ * A build may set another step (host experiments for the FPGA: 8 = every 256th). */
+#ifndef PF_SHIFT
 #define PF_SHIFT 6
+#endif
 #define PF_N ((1 << (16 - PF_SHIFT)) + 1)
 
 /* The VCR gate table: indices up to Vddt^2 / 2^16 with the largest Vddt (Vth offset
- * -0.5 V), in 64-steps. */
-#define PF_VG_N 1200
+ * -0.5 V), in 2^PF_SHIFT-steps (1200 at 64). */
+#define PF_VG_N ((1200 << 6) >> PF_SHIFT)
 /* ... and its head at full resolution: a sqrt is too steep near 0 for 64-wide steps
  * (interpolated, up to 512 off below index 64, 37 below 128; with this, 2 at most) */
 #define PF_VG_HEAD 1024
 
-/* summer: 2..6 inputs, (n << 10) + 1 entries each; mixer: 0..7 inputs (0: 2 entries) */
+/* summer: 2..6 inputs, (n << 10) + 1 entries each; mixer: 0..7 inputs (0: 2 entries).
+ * PF_AVGIDX (a host experiment for the FPGA's block RAM): PF_N entries for every input
+ * count, indexed by the average of the inputs (the sum / n) instead of the sum. */
+#ifndef PF_AVGIDX
+#define PF_AVGIDX 0
+#endif
+#if PF_AVGIDX
+#define PF_SUMMER_SIZE (5 * PF_N)
+#define PF_MIXER_SIZE (2 + 7 * PF_N)
+#else
 #define PF_SUMMER_SIZE ((2 + 3 + 4 + 5 + 6) * (PF_N - 1) + 5)
 #define PF_MIXER_SIZE (2 + (1 + 2 + 3 + 4 + 5 + 6 + 7) * (PF_N - 1) + 7)
+#endif
 
 typedef struct pf6581_params
 {

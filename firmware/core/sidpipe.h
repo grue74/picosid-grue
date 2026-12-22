@@ -1,11 +1,14 @@
 /*
  * picosid-grue: core 0's side of the firmware, shared by the board and the host checks.
  *
- * One bus word per Φ2 cycle. A write is applied at its cycle (the cycles before it are
- * clocked first), then its own cycle counts. The voices run 3 cycles at a time (pv_clock3)
- * when no write falls in between, else one by one. Every frameLen cycles (the filter's
- * rateDiv) make a frame: the voices' sums and the envelopes of its last cycle, for the
- * filter on core 1. The filter's register writes go to the sink in order with the frames.
+ * Bus words come packed (packed(): one word per SID access or per 32 idle cycles, from the
+ * board's PIO and in the self-test, see PACK_SHIFT) or one per Φ2 cycle (word(), which
+ * packed() calls for each access; some PC checks feed it directly). A write is applied at
+ * its cycle (the cycles before it are clocked first), then its own cycle counts. The voices
+ * run 3 cycles at a time (pv_clock3) when no write falls in between, else one by one. Every
+ * frameLen cycles (the filter's rateDiv) make a frame: the voices' sums and the envelopes
+ * of its last cycle, for the filter on core 1. The filter's register writes go to the sink
+ * in order with the frames.
  *
  * Sink: frame(const int32_t v[3], const uint8_t env[3]), write(int reg, uint8_t value) (the
  * filter's registers), config(int reg, uint8_t value) ($D41D-$D41F), reset().

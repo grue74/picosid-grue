@@ -1,8 +1,8 @@
 /*
- * picosid-grue: a 6581 chip profile's fixed-filter parameters, built from residfp's model
- * (RESIDFP_SAMPLED: only the entries the fixed filter uses), as the firmware does at
- * power-on and on a profile switch. host/pfbuild runs the same code and pfcompare.py checks
- * it against pfexport's full builds.
+ * picosid-grue: a chip profile's fixed-filter parameters (6581 or 8580), built from
+ * residfp's model (RESIDFP_SAMPLED: only the entries the fixed filter uses), as the
+ * firmware does at power-on and on a profile switch. host/pfbuild runs the same code and
+ * pfcompare.py checks it against pfexport's full builds.
  *
  * Copyright 2026 Jarkko Lehti. GPL v2 or later.
  */

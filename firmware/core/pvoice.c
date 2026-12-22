@@ -4,6 +4,81 @@
  * Ported from reSIDfp (libsidplayfp) WaveformGenerator and EnvelopeGenerator:
  * Copyright 2011-2025 Leandro Nini, 2007-2010 Antti Lankila, 2004 Dag Lem.
  * Copyright 2026 Jarkko Lehti. GPL v2 or later.
+ *
+ * WHY THIS FILE LOOKS THE WAY IT DOES
+ *
+ * Core 0 runs the C64's bus and these voices. At 300 MHz it has about 304 CPU cycles per
+ * SID cycle (PAL: 985 kHz), and reading the bus takes part of that. residfp's own voice
+ * code costs about 478 per SID cycle on the board, and a plain per-cycle port of it
+ * (pv_clock below) still about 370: the Cortex-M33 spends most of that loading and storing
+ * each voice's state every cycle. So the voices are clocked three SID cycles at a time
+ * (pv_clock3), and in each batch every voice takes a shortcut when nothing rare can happen
+ * in it. Core 0 as a whole now needs about 225-245 CPU cycles per SID cycle on typical
+ * tunes and about 270 on the heaviest exact ones found in HVSC; one tune (Lft's Scene
+ * Spirit on the 8580) still needs the overload rule below for long stretches.
+ *
+ * Every shortcut gives the same result as the per-cycle code, bit for bit, every cycle:
+ * the outputs, OSC3 and ENV3, and the whole state after each batch. firmware/host/pvcheck
+ * checks that against residfp-grue, on tune dumps and on long runs of random writes. The
+ * one exception is the overload rule (at the end of this comment), which is only on while
+ * core 0 is behind the bus.
+ *
+ * Words used below:
+ *  - batch: the 3 SID cycles pv_clock3 runs. The caller (sidpipe.h) runs single cycles
+ *    with pv_clock up to each register write, so every write lands on its exact cycle.
+ *  - run: how many more cycles an oscillator (waveRun) or an envelope (envRun) may take its
+ *    fast path before something rare can happen. It is worked out once (waveRunFrom,
+ *    envRunFrom) and then counted down, so most batches do no checking at all. A register
+ *    write zeroes only the runs it can affect (pv_write).
+ *  - rate match: the envelope's 15-bit LFSR reaching the value of the ADSR rate; that is
+ *    when the envelope counter can step. The LFSR is kept as its position in its
+ *    32767-step sequence, so the cycles to the next match are a subtraction.
+ *  - pipelines (statePipeline, envPipeline, expPipeline, resetLfsr): residfp's model of the
+ *    chip's 1-4 cycle delays between a rate match or a gate write and the counter's step.
+ *    They are what makes the "ADSR delay bug" exact, and most envelope shortcuts wait until
+ *    none of them is pending.
+ *  - asleep: an envelope whose next events are known in advance. It skips them, and
+ *    envWake works out its state when something needs it (pv_sid.lazyMask).
+ *
+ * The oscillator, per batch (wave3):
+ *  - waveFast3: the three cycles with the state in registers, in four branches: a plain
+ *    waveform; a combined waveform through its pulldown table; the test bit holding the
+ *    oscillator still (one output for all three cycles); a general branch for the rest.
+ *  - A run ends where the exact code does something rare: a noise shift starting
+ *    (accumulator bit 19 rising), the floating DAC fading with waveform 0, the test bit's
+ *    shift register reset. Noise combined with another waveform writes back into the noise
+ *    register every cycle, so it normally takes the exact code; four cases where that
+ *    writeback provably changes nothing stay fast (noiseDark, noiseStill, testNoiseStill,
+ *    noiseQuiet). Each was added for tunes that overloaded the board, named at each.
+ *  - waveShift3: a noise shift under way and nothing else rare: per cycle, in registers.
+ *  - waveExact3: the per-cycle code, three times.
+ *
+ * The envelope, per batch (env3), cheapest first:
+ *  - envFast3: no rate match in the batch, so the counter can't change; only the LFSR
+ *    counts on.
+ *  - envSleep, envStep: an envelope standing still (at the sustain level, or released to 0)
+ *    or moving at a fixed period (attack, decay or release with nothing pending) sleeps. It
+ *    skips its rate matches, envStep steps its counter at precomputed cycles, and envWake
+ *    works out the LFSR, the exponential counter and the pipelines later.
+ *  - envMatch3: the batch with a rate match and nothing pending, in closed form.
+ *  - envFrozen3: a still envelope with something pending, per cycle, in registers.
+ *  - envExact3: the per-cycle code, three times.
+ *
+ * A whole batch goes to pv_clock three times when the voices can't be done one after
+ * another: a hard sync inside the batch, or the ring modulation case in clock3Model.
+ *
+ * The overload rule (pv_sid.approx; the firmware sets it while core 0 is behind the bus):
+ * an envelope step waiting in a pipeline is taken at once instead of 1-4 cycles later
+ * (envApprox3, envApproxKeep), which saves the exact batches around each rate match. The
+ * LFSR and the rates stay exact; the counter can be off by one step at most, rarely
+ * (0.01-0.1% of voice cycles while the rule is on, pvcheck -a). The caller also lets
+ * frequency, pulse width and filter writes go up to 2 cycles early then (sidpipe.h).
+ *
+ * Changing this code: judge speed on the board only (the self-test or a tune bench, the
+ * normal build: PV_TIMING itself adds about 80 cycles), and exactness with pvcheck -b on
+ * the dumps and long fuzz runs (some bugs showed up only after ~200 M cycles). Code layout
+ * alone moves the timings by a few cycles. The history and the measurements are in
+ * docs/next-steps.md (from "The voices in flat C") and docs/hvsc-scan2.md.
  */
 
 #include "pvoice.h"
@@ -33,6 +108,11 @@ static void __attribute__((destructor)) pv_envstatPrint(void)
 
 #define PV_INLINE static inline __attribute__((always_inline))
 
+/* Switches for development. The defaults (1) are the firmware. Built with one at 0 (the
+ * firmware's PICOSID_EXTRA_DEFS, e.g. "PV_SHIFT3=0"), that shortcut is off, to measure on
+ * the board what it saves; the results stay exact either way (PV_KEEP only changes the
+ * overload rule). PV_TIMING (the board) and PV_PROFILE and PV_ENVSTAT (pvcheck on the PC)
+ * count where the time goes. */
 #ifndef PV_SLEEP
 #define PV_SLEEP 1      /* envSleep (0: frozen envelopes clocked per match, for timing it) */
 #endif
@@ -231,8 +311,13 @@ static void setPulldown(pv_sid *s, pv_voice *v)
     }
 }
 
-/* ---------------------------------------------------------------- waveform: per cycle */
+/* ---------------------------------------------------------------- waveform: per cycle
+ *
+ * The exact code, one cycle at a time, as residfp. The fast paths below must give what
+ * these give. */
 
+/* one cycle of the oscillator (residfp's WaveformGenerator::clock): the accumulator, the
+ * noise shift's two phases, and with the test bit the shift register's slow reset */
 PV_INLINE void waveClock(pv_voice *v, int is6581)
 {
     if (v->test)
@@ -270,6 +355,10 @@ PV_INLINE void waveClock(pv_voice *v, int is6581)
     }
 }
 
+/* one cycle's output (residfp's WaveformGenerator::output): the waveform table, the pulse
+ * and noise masks, the combined waveforms' pulldown, OSC3 (a cycle late for the 8580's
+ * triangle and sawtooth), the 6581's MSB pulldown, and with waveform 0 the floating DAC's
+ * fade. prevAcc: the accumulator ring modulation reads. */
 PV_INLINE uint32_t waveOutput(pv_voice *v, uint32_t prevAcc, int is6581)
 {
     if (v->waveform != 0)
@@ -307,8 +396,11 @@ PV_INLINE uint32_t waveOutput(pv_voice *v, uint32_t prevAcc, int is6581)
     return v->waveOut;
 }
 
-/* ---------------------------------------------------------------- envelope */
+/* ---------------------------------------------------------------- envelope
+ *
+ * The exact code, one cycle at a time, as residfp's EnvelopeGenerator. */
 
+/* the state change a gate write or the attack's peak started, a few cycles later */
 PV_INLINE void stateChange(pv_voice *v)
 {
     v->statePipeline--;
@@ -342,6 +434,7 @@ PV_INLINE void stateChange(pv_voice *v)
     }
 }
 
+/* the exponential counter's period: the decay and release slow down at these levels */
 PV_INLINE void setExpCounter(pv_voice *v)
 {
     switch (v->counter)
@@ -356,6 +449,7 @@ PV_INLINE void setExpCounter(pv_voice *v)
     }
 }
 
+/* one cycle of the envelope: the pipelines, then the LFSR (a rate match resets it next) */
 PV_INLINE void envClock(pv_voice *v)
 {
     v->env3 = v->counter;
@@ -422,6 +516,10 @@ PV_INLINE void envClock(pv_voice *v)
 static void envRestore(pv_voice *v);     /* the overload rule (envApproxKeep) */
 static void envWake(pv_sid *s, pv_voice *v);
 
+/* Hard sync: an oscillator's MSB rising resets the next voice's accumulator when that
+ * voice has its sync bit. Rather than test it every cycle, the cycles to the next possible
+ * sync are worked out here (nextVoiceSync), after every write and every sync; pv_clock3
+ * hands a batch with one in it to pv_clock. sync = 1: do this cycle's syncs first. */
 static void voiceSync(pv_sid *s, int sync)
 {
     if (sync)
@@ -449,6 +547,7 @@ static void voiceSync(pv_sid *s, int sync)
     }
 }
 
+/* a control register write ($04, $0B, $12): waveform, test, ring, sync and gate */
 static void writeControl(pv_sid *s, pv_voice *v, uint8_t control)
 {
     const int is6581 = s->is6581;
@@ -791,8 +890,9 @@ static int testNoiseStill(const pv_voice *v)
  * to 0 whatever the accumulator does, so the output is the pulldown of 0 and the writeback
  * clears nothing more; only a shift (bit 19, which ends the run) brings register bits to
  * the output. The fast path's general branch computes the same, without the writeback.
- * The register needn't be empty (locked up): a test bit each frame refills it (JO's First Digi: voice 1 at $F3, every waveform, re-armed by
- * $F9 every frame; the exact cycles put core 0 behind and the board stalled). */
+ * The register needn't be empty (locked up): a test bit each frame refills it (JO's First
+ * Digi: voice 1 at $F3, every waveform, re-armed by $F9 every frame; the exact cycles put
+ * core 0 behind and the board stalled). */
 PV_INLINE int noiseDark(const pv_voice *v)
 {
     return !v->test && v->noiseOutput == 0 && (v->shiftRegister & ~SHIFT_MASK) == 0;
@@ -820,15 +920,15 @@ static int noiseStill(const pv_voice *v)
         && (v->shiftRegister & (SHIFT_MASK | noiseWriteback(out))) == v->shiftRegister;
 }
 
-/* Combined noise locked up (noiseDark, the whole register 0), after a shift (shiftLatch and testOrReset 0) and
- * with the output 0: a noise shift then shifts zeros into zeros and writes back a 0, and the
- * output stays 0. Only shiftPipeline moves (2, 1, 0): the fast path keeps it (shiftPipe3),
- * for a control write may change the waveform before its phase 2, which then writes the
- * new waveform's output back into the register (fuzz seed 191 found that: a pipeline left
- * at 0 put the 6581's MSB pulldown and the sync out of step). So the shifts need no exact
- * cycles. Jammer's Warped Speeds holds voices at noise+tri+saw ($E0/$F0) for seconds: each
- * bit 19 rise sent the voice to the exact code, a quarter of its batches in the tune's
- * heaviest part. */
+/* Combined noise locked up (noiseDark, the whole register 0), after a shift (shiftLatch
+ * and testOrReset 0) and with the output 0: a noise shift then shifts zeros into zeros and
+ * writes back a 0, and the output stays 0. Only shiftPipeline moves (2, 1, 0): the fast
+ * path keeps it (shiftPipe3), for a control write may change the waveform before its phase
+ * 2, which then writes the new waveform's output back into the register (fuzz seed 191
+ * found that: a pipeline left at 0 put the 6581's MSB pulldown and the sync out of step).
+ * So the shifts need no exact cycles. Jammer's Warped Speeds holds voices at noise+tri+saw
+ * ($E0/$F0) for seconds: each bit 19 rise sent the voice to the exact code, a quarter of
+ * its batches in the tune's heaviest part. */
 PV_INLINE int noiseQuiet(const pv_voice *v)
 {
     return v->waveform > 8 && !v->test
@@ -846,6 +946,7 @@ PV_INLINE void shiftPipe3(pv_voice *v, const uint32_t accOut[3])
                          : ((accOut[1] & ~accOut[0]) & 0x80000) ? 1 : 0;
 }
 
+/* the oscillator's run (see RUN_FOREVER's comment above): 0 = the exact code now */
 static uint32_t waveRunFrom(const pv_voice *v)
 {
     if ((v->shiftPipeline && !noiseQuiet(v))
@@ -1196,6 +1297,7 @@ static void waveShift3(pv_voice *v, const uint32_t prevAcc[3], uint32_t accOut[3
     v->shiftPipeline = pipe;
 }
 
+/* One envelope's 3 cycles on the exact code */
 static void envExact3(pv_voice *v, uint8_t e[3][3], int col)
 {
     for (int k = 0; k < 3; k++)
@@ -1205,6 +1307,7 @@ static void envExact3(pv_voice *v, uint8_t e[3][3], int col)
     }
 }
 
+/* One envelope's 3 cycles without a rate match: the counter stays, the LFSR counts on */
 PV_INLINE void envFast3(pv_voice *v, uint8_t e[3][3], int col)
 {
     const uint8_t c = v->counter;
@@ -1799,6 +1902,8 @@ static __attribute__((noinline)) int envRest3(pv_voice *v, uint8_t e[3][3], int 
     return 0;
 }
 
+/* One envelope's 3 cycles: the cheapest path that is valid now (the list at the top of
+ * the file). Returns 1 if it took a fast path (for the statistics only). */
 PV_INLINE int env3(pv_sid *s, pv_voice *v, uint8_t e[3][3], int col, int approx)
 {
 #ifdef PV_TIMING
@@ -2041,6 +2146,8 @@ PV_FAST void pv_clock_parts(pv_sid *s, uint16_t wave[3], uint8_t env[3], int par
     env[2] = v[2].counter;
 }
 
+/* One SID cycle on the exact code, residfp's order: the reference every fast path must
+ * equal. The firmware runs it for the 0-2 cycles before a register write. */
 PV_FAST void pv_clock(pv_sid *s, uint16_t wave[3], uint8_t env[3])
 {
     const int is6581 = s->is6581;
