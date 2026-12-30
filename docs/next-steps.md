@@ -1166,5 +1166,10 @@ fine), the second drive dropped for room. The empty branch `feat/u2p-filter` was
 - **The user, with the sweep build at ~413 ns:** "sounds much better now" (profile 16).
 - **The clean build on the C128's board (lean):** 12 s of the demo's log without a
   wrong $D417/$D418 value; the user: "sounds stable now".
-- **Not tested yet:** this timing on a C64 and a U64, and NTSC (a shorter high phase, ~489 ns).
+- **On the U64E-II (PAL, socket 1, profile and settings kept), before and after the update:** every
+  value to $D400-$D418 and read back, 153,600 writes each: 0 wrong both times. Cybernoid,
+  recorded: 0.9993 median correlation, octave bands within 0.03 dB (two runs of one firmware:
+  0.95-0.99, the start differs). picoflash twice, the second time received with the new
+  timing: 31 of 31 frames, none sent again.
+- **Not tested yet:** a real C64, and NTSC (a shorter high phase, ~489 ns).
 - The console's keys '1'-'3' mute the voices: don't reuse the digits in a test build.
