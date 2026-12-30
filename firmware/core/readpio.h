@@ -80,13 +80,14 @@ static inline void readpio_build(uint16_t prog[READPIO_LENGTH], uint phi2Pin)
 /*
  * The write watcher (its own PIO block): on a write to the SID it pushes the register and the
  * data byte (bits 8-12, 0-7: A0-A4 are GPIO 21-25); a DMA channel stores the byte as the bus value (8-bit reads of
- * the FIFO: the bottom byte), ~0.4 us after Φ2 rose (core 0 is up to ~30 us behind the bus,
+ * the FIFO: the bottom byte), ~0.45 us after Φ2 rose (core 0 is up to ~30 us behind the bus,
  * and a program may read the bus value a few cycles after a write). A second SM with the
  * same program feeds core 1's fake OSC3 (core/fake3.h).
  *
  *   loop:   wait 0 gpio Φ2
- *           wait 1 gpio Φ2
- *           nop [31], nop [31], nop [31]   ~320 ns at 300 MHz: the data valid (as the sampler)
+ *           wait 1 gpio Φ2 [17]
+ *           nop [31], nop [31], nop [31]   the data is read ~410 ns after the edge at 300 MHz
+ *                                          (as the sampler: why so late, see buspio.h)
  *           jmp pin loop            the JMP pin is R/W: a read isn't ours
  *           mov osr, pins
  *           out null, 13
@@ -99,13 +100,14 @@ static inline void readpio_build(uint16_t prog[READPIO_LENGTH], uint phi2Pin)
  */
 
 #define WRITEPIO_LENGTH 14
+#define WRITEPIO_LATE 17        /* extra delay at the edge, PIO cycles (0-31) */
 
 static inline void writepio_build(uint16_t prog[WRITEPIO_LENGTH], uint phi2Pin)
 {
     const uint loop = 0;
     int i = 0;
     prog[i++] = (uint16_t)pio_encode_wait_gpio(false, phi2Pin);
-    prog[i++] = (uint16_t)pio_encode_wait_gpio(true, phi2Pin);
+    prog[i++] = (uint16_t)(pio_encode_wait_gpio(true, phi2Pin) | pio_encode_delay(WRITEPIO_LATE));
     prog[i++] = (uint16_t)(pio_encode_nop() | pio_encode_delay(31));
     prog[i++] = (uint16_t)(pio_encode_nop() | pio_encode_delay(31));
     prog[i++] = (uint16_t)(pio_encode_nop() | pio_encode_delay(31));

@@ -1148,3 +1148,23 @@ fine), the second drive dropped for room. The empty branch `feat/u2p-filter` was
   (as a SID, Commodore, Atari, calibrated), a range trim, and the calibration in
   picoconf. Tested in a C128 with Commodore paddles. On the Ultimate 64 Elite-II the
   paddles don't reach the SID sockets (GideonZ/1541ultimate#1215).
+
+## The bus sampler reads later: C128 at 2 MHz (2026-12-30)
+
+- **The fault (the user's PAL C128, v0.5.1):** Crest's "Risen from Oblivion" (VIC-II version),
+  the tune after the family picture, sounded harsh on the 8580 and broken on a 6581. The
+  counters were clean. The access log ('w') against x128sc's SID dump of the same tune: 3577
+  of 5690 filter writes ($D416-$D418) wrong, each one the right value with bits of $D4 added
+  ($F1 -> $F5, $1F -> $DF); all the other registers right.
+- **The cause:** the player runs at 2 MHz, and the 8502 puts the data on the bus later than a
+  6510. At ~333 ns after the edge the byte before was still there: $D4, the high byte of
+  STA $D4xx.
+- **The sweep (reading points 333-436 ns, 4 s each):** wrong $D417/$D418 values at 333 ns,
+  none at 346 and later. Now ~410 ns, the sampler and the write watchers (BUSPIO_LATE,
+  WRITEPIO_LATE). piosim.py's bus now has the data valid only from 110 PIO cycles: the old
+  timing fails there, the new one passes.
+- **The user, with the sweep build at ~413 ns:** "sounds much better now" (profile 16).
+- **The clean build on the C128's board (lean):** 12 s of the demo's log without a
+  wrong $D417/$D418 value; the user: "sounds stable now".
+- **Not tested yet:** this timing on a C64 and a U64, and NTSC (a shorter high phase, ~489 ns).
+- The console's keys '1'-'3' mute the voices: don't reuse the digits in a test build.

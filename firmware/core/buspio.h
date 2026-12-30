@@ -1,8 +1,12 @@
 /*
  * picosid-grue: the bus sampler's PIO program, packed (see sidpipe.h, PACK_SHIFT).
  *
- * Once per Φ2 cycle, ~320 ns after Φ2 rises (96 PIO cycles at 300 MHz plus the edge), it
- * looks at /CS (the JMP pin):
+ * Once per Φ2 cycle, ~410 ns after Φ2 rises (BUSPIO_LATE + 100 PIO cycles at 300 MHz, the
+ * synchronizers included), it looks at /CS (the JMP pin). Late, as the SID itself takes the
+ * data when Φ2 falls (~500 ns): a C128 at 2 MHz puts it on the bus late, and at ~330 ns the
+ * byte before was still there ($D4 of an STA $D4xx: its bits were added to the value).
+ * Measured on a PAL C128 (2026-12-30): wrong at ~333 ns, right at ~346-436 ns.
+ *
  * - /CS low (a SID access): pushes the pins 0-25 with X in bits 26-31: X counts down from
  *   31 in the idle cycles, so 31 - X idle cycles came before it.
  * - /CS high: counts the cycle in X; on the 32nd idle cycle in a row it pushes the pins with
@@ -24,15 +28,16 @@
 
 #define BUSPIO_LENGTH 16
 #define BUSPIO_LOOP 1           /* the per-cycle loop starts here */
+#define BUSPIO_LATE 24          /* extra delay at the edge, PIO cycles (0-31) */
 
 static inline void buspio_build(uint16_t prog[BUSPIO_LENGTH], uint phi2Pin)
 {
     const uint idle = 11;
     int i = 0;
     prog[i++] = (uint16_t)pio_encode_set(pio_x, 31);
-    /* BUSPIO_LOOP: wait for the rising edge, then ~330 ns into the high phase */
+    /* BUSPIO_LOOP: wait for the rising edge, then ~410 ns into the high phase */
     prog[i++] = (uint16_t)pio_encode_wait_gpio(false, phi2Pin);
-    prog[i++] = (uint16_t)pio_encode_wait_gpio(true, phi2Pin);
+    prog[i++] = (uint16_t)(pio_encode_wait_gpio(true, phi2Pin) | pio_encode_delay(BUSPIO_LATE));
     prog[i++] = (uint16_t)(pio_encode_nop() | pio_encode_delay(31));
     prog[i++] = (uint16_t)(pio_encode_nop() | pio_encode_delay(31));
     prog[i++] = (uint16_t)(pio_encode_nop() | pio_encode_delay(31));

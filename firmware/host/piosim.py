@@ -3,9 +3,10 @@ C64 bus, PIO cycle by PIO cycle, and checks the words it pushes.
 
     python -I piosim.py <piodump.exe> <dump> <packed_words.bin> [SID cycles]
 
-- The bus: Φ2 at 985248 Hz (280.13 PIO cycles at 276 MHz), low then high; /CS, R/W, the
-  address and the data valid only from 30-50 PIO cycles after the rise until the fall (junk
-  on the data lines before); GPIO inputs seen 2 PIO cycles late (the synchronizers).
+- The bus: Φ2 at 985248 Hz (304.49 PIO cycles at 300 MHz), low then high; /CS, R/W and the
+  address valid only from 30 PIO cycles after the rise until the fall, the data from 110 (a
+  C128 at 2 MHz: at 100 the byte before was still there; junk before that); GPIO inputs
+  seen 2 PIO cycles late (the synchronizers).
 - Two bus patterns: the dump (as sidpipe.h's packDump: one idle cycle first) and a random
   one (reads, back-to-back accesses, idle runs of 30-34, 63-65 and long ones, /RES low).
 - Expected words from the plain rule (an access: its pins and 31 - the idle cycles before
@@ -18,7 +19,7 @@ import random
 import subprocess
 import sys
 
-P = 276e6 / 985248
+P = 300e6 / 985248
 HALF = P / 2
 SYNC = 2
 PHI2, CS, RW, RES = 15, 13, 16, 17
@@ -51,7 +52,7 @@ class Bus:
             v |= 1 << CS
         if ph >= HALF + 30 and not (access and not rw):
             v |= 1 << RW
-        v |= data if ph >= HALF + 50 else self.rnd.getrandbits(8)
+        v |= data if ph >= HALF + 110 else self.rnd.getrandbits(8)
         return v
 
     def next_edge(self, t, pin, level):
