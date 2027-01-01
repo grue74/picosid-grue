@@ -249,6 +249,7 @@ static void updateMixing(pf6581 *f)
     if (f->hp_) nMix++;
     f->nSum = nSum + 2;
     f->nMix = nMix;
+    f->mixRouteDC = f->p->routeDC * (f->filt1 + f->filt2 + f->filt3);
     f->summer = f->p->summer + summerOffset[nSum + 2];
     f->mixer = f->p->mixer + mixerOffset[nMix];
 }
@@ -370,7 +371,7 @@ PF_INLINE uint16_t step(pf6581 *f, const int32_t v[3], const uint8_t env[3], con
 #undef PF_ADD
     if (p->mixerSpread && n > 1)
         mix = spread_index(q, n, mix, p->mixerSpread, p->spreadVddt);
-    else
+    mix += f->mixRouteDC;           /* the DC step of the voices routed into the filter */
     {
         const int32_t top = n == 0 ? 0 : (n << 16) - 1;
         mix = mix < 0 ? 0 : (mix > top ? top : mix);

@@ -36,16 +36,21 @@
      * fitted. Five values then moved by 1 (ResonanceQ, VoiceRange, OpampGain,
      * K3, K8) so that none equals a chip profile's: VICE's settings-file
      * migration tells a default from a saved value by the value. Up to then
-     * "6581 average (16 chips)" (16 chips, error 0.065). */
+     * "6581 average (16 chips)" (16 chips, error 0.065).
+     * 1 Jan 2027: back to SummerShift 6, because -94 put the levels of $D418
+     * samples with routed voices 16 % off two real chips (now 4 %); the lead
+     * notes stay clean with VoiceRange 1660 (-48.7 dB, Wizball #4 -38.9) and
+     * MixerSpread 1000 (as the two chips measured); cutoff map refitted,
+     * error 0.055. The three group averages: MixerSpread 1000, 1000, 850. */
     { "6581 average (22 chips)",
-      "SidResid6581FilterCurve=0;SidResid6581FilterRange=602;"
+      "SidResid6581FilterCurve=0;SidResid6581FilterRange=642;"
       "SidResid6581DacRatio=2213;SidResid6581Snake=993;"
       "SidResid6581OpampGain=891;SidResid6581ResonanceQ=979;"
-      "SidResid6581WaveOffset=1524;SidResid6581VoiceRange=1544;"
-      "SidResid6581SummerSpread=1704;SidResid6581SummerShift=-94;"
-      "SidResid6581MixerSpread=634;"
-      "SidResid6581CurveK0=684;SidResid6581CurveK1=492;"
-      "SidResid6581CurveK2=74;SidResid6581CurveK3=-243;"
+      "SidResid6581WaveOffset=1524;SidResid6581VoiceRange=1660;"
+      "SidResid6581SummerSpread=1704;SidResid6581SummerShift=6;"
+      "SidResid6581MixerSpread=1000;"
+      "SidResid6581CurveK0=484;SidResid6581CurveK1=492;"
+      "SidResid6581CurveK2=68;SidResid6581CurveK3=-238;"
       "SidResid6581CurveK4=-396;SidResid6581CurveK5=-436;"
       "SidResid6581CurveK6=-538;SidResid6581CurveK7=-38;"
       "SidResid6581CurveK8=-217;SidResid6581DacSlope=1828;"
@@ -387,7 +392,7 @@
      * 2.49 -> 1.48, Digi Skate 2.89 -> 2.35, Frankie 3.99 -> 3.32; BMX
      * 2.26 -> 2.31, F1 2.73 -> 2.78); approved by ear. */
     { "6581R4AR 3488 grue",
-      "SidResid6581FilterCurve=0;SidResid6581FilterRange=719;"
+      "SidResid6581SwitchDC=-1923;SidResid6581FilterCurve=0;SidResid6581FilterRange=719;"
       "SidResid6581DacRatio=2120;SidResid6581DacSlope=1733;"
       "SidResid6581VthOffset=1;SidResid6581Snake=946;SidResid6581OpampLoad=300;"
       "SidResid6581OpampGain=962;"
@@ -467,17 +472,17 @@
     /* 11 Dec 2026: refitted with the least-squares fitter to the test v12
      * recording (all settings at once): test error 0.264 -> 0.222, Wizball clean. No tune recordings. */
     { "6581R4AR 4486 Trurl",
-      "SidResid6581FilterCurve=0;SidResid6581FilterRange=697;"
-      "SidResid6581DacRatio=2120;SidResid6581Snake=1718;"
-      "SidResid6581OpampGain=978;SidResid6581ResonanceQ=1510;"
-      "SidResid6581WaveOffset=1340;SidResid6581VoiceRange=1313;"
-      "SidResid6581SummerSpread=2000;SidResid6581SummerShift=173;"
-      "SidResid6581MixerSpread=1791;SidResid6581CurveK0=657;"
-      "SidResid6581CurveK1=363;SidResid6581CurveK2=-28;"
-      "SidResid6581CurveK3=-333;SidResid6581CurveK4=-695;"
-      "SidResid6581CurveK5=-995;SidResid6581CurveK6=-1000;"
-      "SidResid6581CurveK7=-1000;SidResid6581CurveK8=-218;"
-      "SidResid6581DacSlope=1875;SidResid6581VthOffset=1;"
+      "SidResid6581FilterCurve=0;SidResid6581FilterRange=789;"
+      "SidResid6581DacRatio=2120;SidResid6581Snake=1660;"
+      "SidResid6581OpampGain=1041;SidResid6581ResonanceQ=1440;"
+      "SidResid6581WaveOffset=469;SidResid6581VoiceRange=1306;"
+      "SidResid6581SummerSpread=1881;SidResid6581SummerShift=0;"
+      "SidResid6581MixerSpread=1990;SidResid6581CurveK0=461;"
+      "SidResid6581CurveK1=406;SidResid6581CurveK2=63;"
+      "SidResid6581CurveK3=-182;SidResid6581CurveK4=-536;"
+      "SidResid6581CurveK5=-813;SidResid6581CurveK6=-959;"
+      "SidResid6581CurveK7=-1000;SidResid6581CurveK8=557;"
+      "SidResid6581DacSlope=1712;SidResid6581VthOffset=1;"
       "SidResid6581OpampLoad=300;SidResid6581DacSaturation=0" },
     /* A real CSG 6581R4AR 3789 14 119; HONG KONG HH342116 HC-30 (chip 26 of
      * the fork's test recordings), recorded by Trurl on a C64 (board 250425)
@@ -681,7 +686,7 @@
       "SidResid6581OpampGain=842;SidResid6581ResonanceQ=1148;"
       "SidResid6581WaveOffset=1600;SidResid6581VoiceRange=1616;"
       "SidResid6581SummerSpread=1729;SidResid6581SummerShift=-1;"
-      "SidResid6581MixerSpread=715;SidResid6581CurveK0=327;"
+      "SidResid6581MixerSpread=1000;SidResid6581CurveK0=327;"
       "SidResid6581CurveK1=15;SidResid6581CurveK2=-211;"
       "SidResid6581CurveK3=-44;SidResid6581CurveK4=-348;"
       "SidResid6581CurveK5=-624;SidResid6581CurveK6=-718;"
@@ -701,7 +706,7 @@
       "SidResid6581OpampGain=892;SidResid6581ResonanceQ=978;"
       "SidResid6581WaveOffset=1535;SidResid6581VoiceRange=1682;"
       "SidResid6581SummerSpread=1862;SidResid6581SummerShift=7;"
-      "SidResid6581MixerSpread=702;SidResid6581CurveK0=219;"
+      "SidResid6581MixerSpread=1000;SidResid6581CurveK0=219;"
       "SidResid6581CurveK1=265;SidResid6581CurveK2=108;"
       "SidResid6581CurveK3=-149;SidResid6581CurveK4=-309;"
       "SidResid6581CurveK5=-378;SidResid6581CurveK6=-423;"
@@ -720,7 +725,7 @@
       "SidResid6581OpampGain=912;SidResid6581ResonanceQ=1050;"
       "SidResid6581WaveOffset=1176;SidResid6581VoiceRange=1403;"
       "SidResid6581SummerSpread=1388;SidResid6581SummerShift=3;"
-      "SidResid6581MixerSpread=622;SidResid6581CurveK0=428;"
+      "SidResid6581MixerSpread=850;SidResid6581CurveK0=428;"
       "SidResid6581CurveK1=238;SidResid6581CurveK2=10;"
       "SidResid6581CurveK3=-206;SidResid6581CurveK4=-390;"
       "SidResid6581CurveK5=-420;SidResid6581CurveK6=-534;"

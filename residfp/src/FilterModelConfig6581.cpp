@@ -45,6 +45,18 @@
 namespace reSIDfp
 {
 
+/**
+ * The 6581's volume steps are not even: measured on two chips (6581 1185 and 6581R4AR 3488,
+ * 2027-01-01, every $D418 value; they agree within 0.06 of a step), the step from 7 to 8 is
+ * the largest. Strengths of the steps for the op-amp model below; 15 stays 15. The 8580's
+ * steps are even.
+ */
+static const double volumeSteps[16] =
+{
+    0., 1.113, 2.177, 3.212, 4.258, 5.268, 6.288, 7.270,
+    8.618, 9.568, 10.520, 11.441, 12.372, 13.257, 14.138, 15.
+};
+
 constexpr unsigned int OPAMP_SIZE = 33;
 
 /**
@@ -290,7 +302,7 @@ FilterModelConfig6581::FilterModelConfig6581() :
             vmin,
             vmax);
 
-        buildVolumeTable(opampModel, 12.0);
+        buildVolumeTable(opampModel, 12.0, volumeSteps);
     };
 
     auto filterResonance = [this]
@@ -478,7 +490,7 @@ void FilterModelConfig6581::setResonanceStrength(double strength)
 void FilterModelConfig6581::buildVolume()
 {
     OpAmp opampModel(opampPoints, Vddt, vmin, vmax);
-    buildVolumeTable(opampModel, volumeDiv);
+    buildVolumeTable(opampModel, volumeDiv, volumeSteps);
     if (followerKR <= 0.)
         return;
 

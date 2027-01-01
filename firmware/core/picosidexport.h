@@ -104,6 +104,7 @@ struct PicosidExport
             : static_cast<int32_t>(std::lround(flt.summerSpread * 4096.));
         p.mixerSpread = ablation.noMixerSpread ? 0
             : static_cast<int32_t>(std::lround(flt.mixerSpread * 4096.));
+        p.routeDC = flt.routeDC;
         return true;
     }
 

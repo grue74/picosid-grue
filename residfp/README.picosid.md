@@ -20,3 +20,9 @@ GPL v2 or later, as the original: see `COPYING` and `AUTHORS`.
 - `src/chip_profiles_6581.inc` (2026-12-19): residfp-grue's dark, medium and light 6581
   averages (from its commit 1cd2379) appended at the end, after the copy's own 6581s, so
   that no profile number moves (picosid's profiles 36-38).
+- 6581 volume steps and the level of voices routed into the filter (2027-01-01):
+  `buildVolumeTable` takes the 16 measured step strengths for the 6581; a setting
+  `SidResid6581SwitchDC` (`SID::setFilter6581SwitchDC`, default -1100 a voice) in the chip
+  profiles; `Filter.h` adds the step after the mixer spread; new `SwitchDC` values for the
+  8580 profiles; the four 6581 averages and "6581R4AR 4486 Trurl" refitted. Since
+  2027-01-01 in residfp-grue too (495c643), where the volume steps are a setting of their own.

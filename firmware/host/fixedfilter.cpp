@@ -80,6 +80,12 @@ void inputs(reSIDfp::Voice* voices, bool callOutput, int32_t v[3], uint8_t env[3
 
 std::vector<int32_t>* recordTo = nullptr;
 
+static std::FILE* rawFile()
+{
+    const char* name = std::getenv("PICOSID_RAW_OUT");
+    return name ? std::fopen(name, "wb") : nullptr;
+}
+
 uint16_t clockFixed(reSIDfp::Voice* voices)
 {
     int32_t v[3];
@@ -121,6 +127,9 @@ uint16_t clockFixed(reSIDfp::Voice* voices)
     if (++phase < fixedDiv)
         return held;
     held = fixedAvg ? pf6581_clock_avg(&filter, acc, env) : pf6581_clock(&filter, v, env);
+    static std::FILE* const raw = rawFile();   // PICOSID_RAW_OUT=file: the filter's output as the board's output stage gets it
+    if (raw)
+        std::fwrite(&held, 2, 1, raw);
     acc[0] = acc[1] = acc[2] = 0;
     phase = 0;
     return held;

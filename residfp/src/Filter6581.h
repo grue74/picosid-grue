@@ -408,6 +408,9 @@ public:
 
     ~Filter6581() override;
 
+    /// mixer DC step per voice routed into the filter (routeDC)
+    void setSwitchDC(int32_t dc) { routeDC = dc; }
+
     /**
      * Set filter curve type based on single parameter.
      *

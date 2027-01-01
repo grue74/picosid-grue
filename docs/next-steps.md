@@ -1173,3 +1173,27 @@ fine), the second drive dropped for room. The empty branch `feat/u2p-filter` was
   timing: 31 of 31 frames, none sent again.
 - **Not tested yet:** a real C64, and NTSC (a shorter high phase, ~489 ns).
 - The console's keys '1'-'3' mute the voices: don't reuse the digits in a test build.
+
+## $D418 sample levels: Mahoney's 8-bit samples (2027-01-01, branch sid-levels)
+
+- **The fault:** Mahoney's "Musik Run/Stop" (all of $D418 as an 8-bit DAC, two voices routed
+  into the filter) was distorted: the model's 256 levels were wrong against two real 6581s
+  (1185 and 6581R4AR 3488), recorded on a U64E-II.
+- **Two causes:** the 6581's volume steps aren't even (the step from 7 to 8 is the largest), and
+  a voice routed into the filter moves the mixer's DC (as the 8580's switch DC). Both are after
+  the filter, so its state doesn't change.
+- **The filter (pfilter6581):** `routeDC` in the old padding word, the sum per register write
+  (`mixRouteDC`), one addition a step; with the limits now always applied after the spread.
+- **On the PC (the board's code, 1/4 rate), levels against real chip 6, before -> after:** 1185
+  12.0 -> 4.3 %, 3488 18.1 -> 2.6 %, 4486 21.4 -> 16.4 %, 22-chip average 25.4 -> 4.3 %.
+- **On the C128's board, from floppy** (update 31 of 31 frames, none again, confirmed; the
+  analogue output recorded): the levels follow the new model within 3 % after one smooth
+  curve, the old model 12-16 %. That curve is a compression in the analogue path (the C128's or
+  the board's output circuit, or the mixer's line input), not the firmware's limiter: these
+  samples stay below its knee (raw 15200-36400). Against the real chip the recordings went from
+  18.6 to 15.1 % (1185) and 27.5 to 14.8 % (average).
+- **Not done:** the self-test on the board (needs USB): the cost is one addition and the limits
+  per filter step. The user approved the sound (recordings) on 2027-01-01; released as 0.5.3.
+- The update is four parts now (495 blocks): a hand-made disk needs all `picosid.upd[1-9]`.
+- `PICOSID_RAW_OUT=file` with `refrender --fixed-filter --fixed-div 4 --fixed-avg` writes the
+  filter's raw output, as the board's output stage gets it.

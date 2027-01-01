@@ -81,7 +81,7 @@ typedef struct pf6581_params
     /* --- input spread of the summer and the mixer --- */
     int32_t spreadVddt;             /* nominal Vddt, normalized */
     int32_t summerSpread, mixerSpread;  /* strength, Q12 (0 = off) */
-    int32_t pad;
+    int32_t routeDC;                /* mixer units per voice routed into the filter */
 
     /* --- tables (16-bit normalized voltages, 0 = vmin, 65535 = vmax) --- */
     uint16_t opampRev[PF_N];        /* capacitor charge -> op-amp input (opamp_rev) */
@@ -117,6 +117,7 @@ typedef struct pf6581
     uint8_t filt1, filt2, filt3, filtE, lp, bp_, hp_, voice3off;
     int nSum;                       /* summer inputs: the routed ones + 2 */
     int nMix;                       /* mixer inputs */
+    int32_t mixRouteDC;             /* routeDC times the routed voices */
     uint32_t avgMul;                /* ceil(2^32 / rateDiv): the averaging without a division */
 
     /* pf6581_clock_sum's voice factors, by envelope: envDAC[env] * k / rateDiv

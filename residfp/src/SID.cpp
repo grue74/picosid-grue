@@ -884,6 +884,11 @@ void SID::setFilter6581VoiceDC(double offset)
     config6581->setVoiceDC(offset);
 }
 
+void SID::setFilter6581SwitchDC(int dc)
+{
+    filter6581->setSwitchDC(dc);
+}
+
 void SID::setFilter6581SummerShift(double volts)
 {
     config6581->setSummerShift(volts);

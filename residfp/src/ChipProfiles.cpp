@@ -73,6 +73,9 @@ const Field6581 fields6581[] = {
     { "SidResid6581SummerShift", &ChipSettings6581::summerShift, -1, -1000, 1000, 0 },
     { "SidResid6581SummerSpread", &ChipSettings6581::summerSpread, -1, 0, 2000, 0 },
     { "SidResid6581MixerSpread", &ChipSettings6581::mixerSpread, -1, 0, 2000, 0 },
+    // the mixer DC step per voice routed into the filter; nearly the same for every profile
+    // (-990..-1150 puts the empty mixer where two measured chips have it)
+    { "SidResid6581SwitchDC", &ChipSettings6581::switchDc, -1, -4000, 4000, -1100 },
     { "SidResid6581CurveK0", nullptr, 0, -1000, 1000, 0 },
     { "SidResid6581CurveK1", nullptr, 1, -1000, 1000, 0 },
     { "SidResid6581CurveK2", nullptr, 2, -1000, 1000, 0 },
@@ -217,6 +220,7 @@ void applyChipSettings(SID &sid, const ChipSettings6581 &s)
     sid.setFilter6581VoiceRange(s.voiceRange / 1000.0);
     sid.setFilter6581VoiceDC(s.voiceDc / 1000.0);
     sid.setFilter6581SummerShift(s.summerShift / 1000.0);
+    sid.setFilter6581SwitchDC(s.switchDc);
     sid.setFilter6581SummerSpread(s.summerSpread / 1000.0);
     sid.setFilter6581MixerSpread(s.mixerSpread / 1000.0);
     double shape[9];

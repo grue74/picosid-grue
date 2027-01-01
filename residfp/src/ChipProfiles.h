@@ -69,7 +69,7 @@ struct ChipSettings6581
     int filterCurve, filterRange, combinedStrength, oldCaps;
     int capsC1, capsC2, dacRatio, dacSlope, vthOffset, opampLoad, leak, envLeak;
     int snake, resonanceQ, waveOffset, dacSaturation, voiceRange, voiceDc;
-    int summerShift, summerSpread, mixerSpread;
+    int summerShift, summerSpread, mixerSpread, switchDc;
     int curveKnots[9];
     int resonanceStrength, opampGain, volumeDiv, outputStage, outputBody;
 };

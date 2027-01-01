@@ -542,8 +542,6 @@ uint16_t Filter::clockWith(Voice& voice1, Voice& voice2, Voice& voice3)
     const int32_t vmix3 = (filt3 || voice3off) ? 0 : getNormalizedMixerVoice(wav3, env3);
     const int32_t vmixE = filtE ? 0 : getNormalizedMixerVoice(extin, 0);
     int32_t Vmix = vmix1 + vmix2 + vmix3 + vmixE + Vfilt;
-    if (unlikely(routeDC != 0))
-        Vmix += routeDC * (filt1 + filt2 + filt3);
     if (unlikely(routedThru != 0.f))
     {
         if (routedThruK == 0.)
@@ -565,6 +563,10 @@ uint16_t Filter::clockWith(Voice& voice1, Voice& voice2, Voice& voice3)
         if (hp) in[n++] = Vhp;
         Vmix = spreadIndex(in, n, Vmix, mixerSpread);
     }
+    // after the spread: the best of three places against two 6581s' levels (2027-01-01);
+    // the 8580 has no spread
+    if (unlikely(routeDC != 0))
+        Vmix += routeDC * (filt1 + filt2 + filt3);
 
     // As the summer's. With no mixer inputs at all (every input routed, no
     // filter mode) the table has one entry and the 8580's switch DC alone

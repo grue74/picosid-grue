@@ -29,7 +29,7 @@
      * the value). */
     { "8580 average (10 chips)",
       "SidResid8580FilterCurve=497;SidResid8580Resonance=1037;"
-      "SidResid8580SwitchDC=-137;SidResid8580SampleLevel=24",
+      "SidResid8580SwitchDC=-50;SidResid8580SampleLevel=24",
       "The average of the ten recorded 8580R5s (grue's chips 15, 16 and 23, "
       "Rixa's and Trurl's seven): the default. Samples played through the "
       "volume register about 19 dB below a voice." },
@@ -37,7 +37,7 @@
      * with reSIDfp's sample level. */
     { "8580 model, reSIDfp sample level",
       "SidResid8580FilterCurve=500;SidResid8580Resonance=1000;"
-      "SidResid8580SwitchDC=-205;SidResid8580SampleLevel=0",
+      "SidResid8580SwitchDC=65;SidResid8580SampleLevel=0",
       "The 8580 model as fitted to chips 15 and 23 (the default up to "
       "3.10-gsync-26), with reSIDfp's own volume-register sample level: "
       "samples about 13 dB below a voice, louder than on any measured 8580." },
@@ -47,7 +47,7 @@
      * samples -26/-27 dB re a voice (VICE's default -13). */
     { "8580R5 5092 grue",
       "SidResid8580FilterCurve=500;SidResid8580Resonance=1000;"
-      "SidResid8580SwitchDC=-205;SidResid8580SampleLevel=40",
+      "SidResid8580SwitchDC=-120;SidResid8580SampleLevel=40",
       "CSG 8580R5 5092 25 (two of grue's chips, the same batch): the chips the "
       "8580 model was fitted to; samples played through the volume register "
       "as quiet as on them (about 26 dB below a voice)." },
@@ -56,7 +56,7 @@
      * samples -22 dB. Tunes (Narzod, Doped Pigs, 4 takes) 2.043 -> 1.986. */
     { "8580R5 3488 grue",
       "SidResid8580FilterCurve=516;SidResid8580Resonance=1000;"
-      "SidResid8580SwitchDC=0;SidResid8580SampleLevel=31",
+      "SidResid8580SwitchDC=-80;SidResid8580SampleLevel=31",
       "MOS 8580R5 3488 25 (grue's): a slightly darker filter than the 5092s, "
       "a louder click when a voice is switched into the filter, samples about "
       "22 dB below a voice." },
@@ -65,14 +65,14 @@
      * filter-switch click is not measured (chips 15/23's). */
     { "8580R5 0689 Rixa",
       "SidResid8580FilterCurve=552;SidResid8580Resonance=770;"
-      "SidResid8580SwitchDC=-205;SidResid8580SampleLevel=33",
+      "SidResid8580SwitchDC=-80;SidResid8580SampleLevel=33",
       "MOS 8580R5 0689 25 (Rixa's): the darkest measured 8580 filter and the "
       "softest resonance; samples about 23 dB below a voice." },
     /* Chip 27 (Trurl's), from the SID test (V12): cutoff as chips 15/23,
      * resonance 1.10 of theirs, samples -19 dB (the loudest measured). */
     { "8580R5 1489 Trurl",
       "SidResid8580FilterCurve=500;SidResid8580Resonance=1100;"
-      "SidResid8580SwitchDC=-205;SidResid8580SampleLevel=25",
+      "SidResid8580SwitchDC=-40;SidResid8580SampleLevel=25",
       "8580R5 1489 25 47 (Trurl's): a little more resonance than the 5092s; "
       "samples about 19 dB below a voice." },
     /* Chip 37 (Trurl's), from the SID test (V13): LP/BP cutoff ~10 % above
@@ -80,7 +80,7 @@
      * 1.06 of chip 15's, samples -16 dB. Switch DC not measured. */
     { "8580R5 4587 Trurl",
       "SidResid8580FilterCurve=445;SidResid8580Resonance=1060;"
-      "SidResid8580SwitchDC=-205;SidResid8580SampleLevel=15",
+      "SidResid8580SwitchDC=0;SidResid8580SampleLevel=15",
       "MOS 8580R5 4587 25 (Trurl's): the brightest measured 8580 filter, a "
       "little more resonance than the 5092s; samples about 16 dB below a "
       "voice." },
@@ -88,7 +88,7 @@
      * 15/23, Q at res 15 1.14 of chip 15's (it falls less with FC), samples -19.5 dB. */
     { "8580R5 3987 Trurl",
       "SidResid8580FilterCurve=510;SidResid8580Resonance=1140;"
-      "SidResid8580SwitchDC=-205;SidResid8580SampleLevel=27",
+      "SidResid8580SwitchDC=-80;SidResid8580SampleLevel=27",
       "MOS 8580R5 3987 25 (Trurl's): the cutoff of the 5092s and a "
       "strong resonance; samples about 19 dB below a voice." },
     /* Chip 39 (Trurl's, C64C), from the SID test (V13): cutoff ~8 % below
@@ -98,7 +98,7 @@
      * sample level. */
     { "8580R5 4388 Trurl",
       "SidResid8580FilterCurve=545;SidResid8580Resonance=1110;"
-      "SidResid8580SwitchDC=-205;SidResid8580SampleLevel=-22",
+      "SidResid8580SwitchDC=200;SidResid8580SampleLevel=-22",
       "MOS 8580R5 4388 25 (Trurl's): an 8580 that plays samples - "
       "volume-register samples only about 10 dB below a voice, louder than "
       "on any other measured 8580; a slightly dark filter." },
@@ -107,7 +107,7 @@
      * 15 also lowers its cutoff ~7 %, not modelled), samples -20.4 dB. */
     { "8580R5 2187 Trurl",
       "SidResid8580FilterCurve=440;SidResid8580Resonance=990;"
-      "SidResid8580SwitchDC=-205;SidResid8580SampleLevel=29",
+      "SidResid8580SwitchDC=-80;SidResid8580SampleLevel=29",
       "MOS 8580R5 2187 25 (Trurl's): a bright filter like the 4587, the "
       "resonance of the 5092s; samples about 20 dB below a voice." },
     /* Chip 41 (Trurl's, C64C), from the SID test (V13): LP/BP cutoff ~6 %
@@ -115,6 +115,6 @@
      * res 15 also lowers its cutoff ~4 %, not modelled), samples -20.9 dB. */
     { "8580R5 3691 Trurl",
       "SidResid8580FilterCurve=465;SidResid8580Resonance=1200;"
-      "SidResid8580SwitchDC=-205;SidResid8580SampleLevel=31",
+      "SidResid8580SwitchDC=-80;SidResid8580SampleLevel=31",
       "CSG 8580R5 3691 25 (Trurl's): a slightly bright filter with the "
       "strongest measured resonance; samples about 21 dB below a voice." },

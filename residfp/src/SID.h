@@ -609,6 +609,12 @@ public:
     void setFilter6581SummerShift(double volts);
 
     /**
+     * 6581: mixer DC step per voice routed into the filter (mixer units): the level of
+     * $D418 samples while voices go through the filter (Mahoney's 8-bit samples).
+     */
+    void setFilter6581SwitchDC(int dc);
+
+    /**
      * 6581 filter summer input spread (0 = classic model, 1 = every input
      * transistor conducting on its own): more distortion the more the
      * summer inputs differ, i.e. with several filtered voices. Per chip, live.
